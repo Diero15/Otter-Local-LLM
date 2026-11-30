@@ -79,18 +79,34 @@ import com.example.domain.OpenCodeModelSpec
 import com.example.domain.OpenCodeTier
 import com.example.ui.AttachedSmallFile
 import com.example.ui.StreamingUiState
+import com.example.ui.components.CodeBundler
 import com.example.ui.components.CodeSandboxDialog
 import com.example.ui.components.GeneratedImageCard
 import com.example.ui.components.isExecutableCodeLanguage
 import com.example.ui.components.isHtmlCodeFormat
+import com.example.ui.components.isJsCodeFormat
 import com.example.ui.components.isPythonCodeFormat
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
 
+data class SandboxLaunchRequest(
+    val language: String,
+    val code: String,
+    val extraFiles: Map<String, String> = emptyMap()
+)
+
 sealed interface MessageContentSegment {
     data class PlainText(val text: String) : MessageContentSegment
-    data class CodeBlock(val language: String, val code: String) : MessageContentSegment
+    data class CodeBlock(
+        val language: String,
+        val code: String,
+        val fileName: String? = null,
+        val isBundled: Boolean = false,
+        val bundleBadge: String? = null,
+        val allowPlay: Boolean = true,
+        val extraFiles: Map<String, String> = emptyMap()
+    ) : MessageContentSegment
     data class GeneratedImage(
         val prompt: String,
         val directUrl: String? = null,
@@ -99,121 +115,12 @@ sealed interface MessageContentSegment {
 }
 
 /**
- * Analiza el contenido del mensaje para separar:
- * 1) Etiquetas de generación de imágenes ([GENERAR_IMAGEN: ...], ![alt](url) o bloques <svg>)
- * 2) Bloques de código (```lenguaje ... ```) con sangría estructurada de 4 espacios
- * 3) Texto plano
+ * Analiza el contenido del mensaje delegando al parser robusto en [CodeBundler]:
+ * - Soporta fences ``` y ~~~, bloques sin cerrar al final y lenguaje + archivo en la apertura
+ * - Normaliza lenguajes y extrae etiquetas de imagen / SVG
  */
 fun parseMessageSegments(rawContent: String): List<MessageContentSegment> {
-    val segments = mutableListOf<MessageContentSegment>()
-
-    // 1. Extraer etiqueta [GENERAR_IMAGEN: ...] si está presente al inicio o dentro del mensaje
-    val imgTagRegex = Regex("""\[GENERAR_IMAGEN:\s*([^\]]+)\]""", RegexOption.IGNORE_CASE)
-    var remainingContent = rawContent
-
-    imgTagRegex.findAll(rawContent).forEach { match ->
-        val imgPrompt = match.groupValues[1].trim()
-        if (imgPrompt.isNotBlank()) {
-            segments.add(MessageContentSegment.GeneratedImage(prompt = imgPrompt))
-        }
-    }
-    remainingContent = remainingContent.replace(imgTagRegex, "").trim()
-
-    // 2. Extraer imágenes Markdown ![alt](url) incluyendo data:image/base64 y content://
-    val mdImgRegex = Regex("""!\[([^\]]*)\]\((https?://[^\)]+|data:image/[^\)]+|content://[^\)]+)\)""")
-    mdImgRegex.findAll(remainingContent).forEach { match ->
-        val alt = match.groupValues[1].ifBlank { "Foto adjunta" }
-        val url = match.groupValues[2].trim()
-        segments.add(MessageContentSegment.GeneratedImage(prompt = alt, directUrl = url))
-    }
-    remainingContent = remainingContent.replace(mdImgRegex, "").trim()
-
-    if (!remainingContent.contains("```")) {
-        // Si la respuesta contiene documento HTML directo sin bloque ```, extraerlo como bloque HTML ejecutable
-        val rawHtmlRegex = Regex("""(?is)(<!DOCTYPE\s+html.*?</html\s*>|<html\b.*?</html\s*>)""")
-        val htmlMatch = rawHtmlRegex.find(remainingContent)
-        if (htmlMatch != null) {
-            val beforeHtml = remainingContent.substring(0, htmlMatch.range.first).trim()
-            val htmlCode = formatCodeWithProperIndentation(htmlMatch.value.trim(), "html")
-            val afterHtml = remainingContent.substring(htmlMatch.range.last + 1).trim()
-            if (beforeHtml.isNotBlank()) {
-                segments.add(MessageContentSegment.PlainText(beforeHtml))
-            }
-            if (htmlCode.isNotBlank()) {
-                segments.add(MessageContentSegment.CodeBlock(language = "html", code = htmlCode))
-            }
-            if (afterHtml.isNotBlank()) {
-                segments.add(MessageContentSegment.PlainText(afterHtml))
-            }
-            return segments
-        }
-
-        if (remainingContent.isNotBlank()) {
-            segments.add(MessageContentSegment.PlainText(remainingContent))
-        }
-        return if (segments.isEmpty()) listOf(MessageContentSegment.PlainText(rawContent)) else segments
-    }
-
-    val parts = remainingContent.split("```")
-    for ((index, part) in parts.withIndex()) {
-        if (index % 2 == 0) {
-            if (part.isNotBlank()) {
-                segments.add(MessageContentSegment.PlainText(part.trim('\n')))
-            }
-        } else {
-            val lines = part.lines()
-            val firstLine = lines.firstOrNull()?.trim().orEmpty()
-            val hasLangHeader = firstLine.isNotEmpty() &&
-                !firstLine.contains(" ") &&
-                !firstLine.contains("(") &&
-                !firstLine.contains("{") &&
-                !firstLine.startsWith("<") &&
-                lines.size > 1
-
-            val rawCodeBody = if (hasLangHeader) {
-                lines.drop(1).joinToString("\n")
-            } else {
-                part
-            }
-
-            val language = if (hasLangHeader) {
-                val rawHeader = firstLine.lowercase().trim()
-                when {
-                    rawHeader == "html" || rawHeader == "htm" || rawHeader == ".html" || rawHeader == ".htm" ||
-                        rawHeader.endsWith(".html") || rawHeader.endsWith(".htm") -> "html"
-                    rawHeader == "py" || rawHeader == "python" || rawHeader == "python3" || rawHeader == ".py" ||
-                        rawHeader.endsWith(".py") -> "python"
-                    else -> rawHeader
-                }
-            } else {
-                when {
-                    isHtmlCodeFormat("", rawCodeBody) -> "html"
-                    isPythonCodeFormat("", rawCodeBody) -> "python"
-                    else -> "text"
-                }
-            }
-
-            val formattedCode = formatCodeWithProperIndentation(rawCodeBody.trim('\n'), language)
-            if (formattedCode.isNotBlank()) {
-                // Si el bloque es un SVG, mostrar también su vista previa como imagen generada además del código
-                if (language == "svg" || formattedCode.trimStart().startsWith("<svg", ignoreCase = true)) {
-                    segments.add(
-                        MessageContentSegment.GeneratedImage(
-                            prompt = "Gráfico Vectorial SVG",
-                            svgMarkup = formattedCode
-                        )
-                    )
-                }
-                segments.add(MessageContentSegment.CodeBlock(language = language, code = formattedCode))
-            }
-        }
-    }
-
-    return if (segments.isEmpty()) {
-        listOf(MessageContentSegment.PlainText(rawContent))
-    } else {
-        segments
-    }
+    return CodeBundler.parseMessageSegments(rawContent)
 }
 
 /**
@@ -683,8 +590,8 @@ fun ChatScreen(
     var prompt by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
 
-    // Visor de ejecución de código (HTML Sandbox / Python runner)
-    var sandboxRequest by remember { mutableStateOf<Pair<String, String>?>(null) }
+    // Visor de ejecución de código (HTML Sandbox / Python Pyodide / JS Console)
+    var sandboxRequest by remember { mutableStateOf<SandboxLaunchRequest?>(null) }
 
     // Diálogo de configuración de OpenCode Cloud y Motor
     var showOpenCodeConfigDialog by remember { mutableStateOf(false) }
@@ -745,10 +652,11 @@ fun ChatScreen(
         }
     }
 
-    sandboxRequest?.let { (lang, code) ->
+    sandboxRequest?.let { req ->
         CodeSandboxDialog(
-            initialLanguage = lang,
-            initialCode = code,
+            initialLanguage = req.language,
+            initialCode = req.code,
+            extraFiles = req.extraFiles,
             onDismiss = { sandboxRequest = null }
         )
     }
@@ -840,7 +748,9 @@ fun ChatScreen(
             items(messages, key = { it.id }) { msg ->
                 ChatBubbleItem(
                     message = msg,
-                    onRunCode = { lang, code -> sandboxRequest = lang to code },
+                    onRunCode = { lang, code, extraFiles ->
+                        sandboxRequest = SandboxLaunchRequest(lang, code, extraFiles)
+                    },
                     onEditAndResend = { updatedText ->
                         onEditAndResendMessage(msg, updatedText)
                     }
@@ -851,7 +761,9 @@ fun ChatScreen(
                 item(key = "streaming_bubble") {
                     StreamingChatBubble(
                         state = streamingState,
-                        onRunCode = { lang, code -> sandboxRequest = lang to code }
+                        onRunCode = { lang, code, extraFiles ->
+                            sandboxRequest = SandboxLaunchRequest(lang, code, extraFiles)
+                        }
                     )
                 }
             }
@@ -1412,7 +1324,7 @@ fun ChatScreen(
 @Composable
 fun ChatBubbleItem(
     message: ChatMessageEntity,
-    onRunCode: (language: String, code: String) -> Unit = { _, _ -> },
+    onRunCode: (language: String, code: String, extraFiles: Map<String, String>) -> Unit = { _, _, _ -> },
     onEditAndResend: (String) -> Unit = {}
 ) {
     val isUser = message.isUser
@@ -1422,15 +1334,18 @@ fun ChatBubbleItem(
     var isEditing by remember { mutableStateOf(false) }
     var editedText by remember(message.content) { mutableStateOf(message.content) }
 
-    // El botón Play solo se habilita cuando el mensaje es una respuesta generada en el chat (!isUser)
-    // y contiene formato de código HTML o un script en Python (.py)
-    val segments = remember(message.content) { parseMessageSegments(message.content) }
+    // Para respuestas del asistente (!isUser), parsear con CodeBundler y empaquetar HTML+CSS+JS / multi-Python
+    val segments = remember(message.content, isUser) {
+        val parsed = parseMessageSegments(message.content)
+        if (isUser) parsed else CodeBundler.bundleWebBlocks(parsed)
+    }
     val firstExecutableBlock = remember(segments, isUser) {
         if (isUser) {
             null
         } else {
-            segments.filterIsInstance<MessageContentSegment.CodeBlock>()
-                .firstOrNull { isExecutableCodeLanguage(it.language, it.code) }
+            val codeBlocks = segments.filterIsInstance<MessageContentSegment.CodeBlock>()
+            codeBlocks.firstOrNull { it.isBundled && it.allowPlay && isExecutableCodeLanguage(it.language, it.code) }
+                ?: codeBlocks.firstOrNull { it.allowPlay && isExecutableCodeLanguage(it.language, it.code) }
         }
     }
 
@@ -1559,12 +1474,16 @@ fun ChatBubbleItem(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        // Botón PLAY junto a Copiar (habilitado solo en respuestas de IA con código HTML o Python .py)
+                        // Botón PLAY junto a Copiar (usa el bloque ya empaquetado si existe)
                         if (!isUser && firstExecutableBlock != null) {
-                            val playLabel = if (isHtmlCodeFormat(firstExecutableBlock.language, firstExecutableBlock.code)) {
-                                "Play (HTML)"
-                            } else {
-                                "Play (Python .py)"
+                            val playLabel = when {
+                                firstExecutableBlock.isBundled && isHtmlCodeFormat(firstExecutableBlock.language, firstExecutableBlock.code) ->
+                                    "Play (Paquete Web)"
+                                isHtmlCodeFormat(firstExecutableBlock.language, firstExecutableBlock.code) ->
+                                    "Play (HTML)"
+                                isPythonCodeFormat(firstExecutableBlock.language, firstExecutableBlock.code) ->
+                                    "Play (Python)"
+                                else -> "Play (JS)"
                             }
                             Surface(
                                 color = Color(0xFF1F3A2D),
@@ -1572,7 +1491,11 @@ fun ChatBubbleItem(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
                                     .clickable {
-                                        onRunCode(firstExecutableBlock.language, firstExecutableBlock.code)
+                                        onRunCode(
+                                            firstExecutableBlock.language,
+                                            firstExecutableBlock.code,
+                                            firstExecutableBlock.extraFiles
+                                        )
                                     }
                                     .testTag("play_message_code_${message.id}")
                             ) {
@@ -1583,7 +1506,7 @@ fun ChatBubbleItem(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.PlayArrow,
-                                        contentDescription = "Ejecutar código HTML o Python del mensaje",
+                                        contentDescription = "Ejecutar código del mensaje",
                                         modifier = Modifier.size(14.dp),
                                         tint = Color(0xFF9ECE6A)
                                     )
@@ -1694,7 +1617,7 @@ fun FormattedMessageContent(
     segments: List<MessageContentSegment>,
     textColor: Color,
     allowCodeExecution: Boolean = true,
-    onRunCode: (language: String, code: String) -> Unit = { _, _ -> }
+    onRunCode: (language: String, code: String, extraFiles: Map<String, String>) -> Unit = { _, _, _ -> }
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         segments.forEach { segment ->
@@ -1719,8 +1642,10 @@ fun FormattedMessageContent(
                     IndentedCodeBlockCard(
                         language = segment.language,
                         code = segment.code,
-                        allowCodeExecution = allowCodeExecution,
-                        onRunCode = { onRunCode(segment.language, segment.code) }
+                        fileName = segment.fileName,
+                        bundleBadge = segment.bundleBadge,
+                        allowCodeExecution = allowCodeExecution && segment.allowPlay,
+                        onRunCode = { onRunCode(segment.language, segment.code, segment.extraFiles) }
                     )
                 }
             }
@@ -1732,6 +1657,8 @@ fun FormattedMessageContent(
 fun IndentedCodeBlockCard(
     language: String,
     code: String,
+    fileName: String? = null,
+    bundleBadge: String? = null,
     allowCodeExecution: Boolean = true,
     onRunCode: () -> Unit = {}
 ) {
@@ -1743,10 +1670,13 @@ fun IndentedCodeBlockCard(
     val canExecute = remember(language, code, allowCodeExecution) {
         allowCodeExecution && isExecutableCodeLanguage(language, code)
     }
-    val headerBadgeText = remember(language, code) {
+    val headerBadgeText = remember(language, code, fileName, bundleBadge) {
         when {
+            !bundleBadge.isNullOrBlank() -> bundleBadge
+            !fileName.isNullOrBlank() -> "${language.uppercase()} • $fileName"
             isHtmlCodeFormat(language, code) -> "HTML"
             isPythonCodeFormat(language, code) -> "PYTHON (.PY)"
+            isJsCodeFormat(language, code) -> "JAVASCRIPT"
             else -> language.uppercase()
         }
     }
@@ -1756,10 +1686,14 @@ fun IndentedCodeBlockCard(
         shape = RoundedCornerShape(10.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, Color(0xFF2B3245), RoundedCornerShape(10.dp))
+            .border(
+                width = if (!bundleBadge.isNullOrBlank()) 1.5.dp else 1.dp,
+                color = if (!bundleBadge.isNullOrBlank()) Color(0xFF3D59A1) else Color(0xFF2B3245),
+                shape = RoundedCornerShape(10.dp)
+            )
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            // Cabecera del bloque de código con etiqueta del lenguaje + Botón Play (solo para HTML o Python .py) + Botón Copiar
+            // Cabecera del bloque de código con etiqueta del lenguaje/paquete + Botón Play + Botón Copiar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1770,20 +1704,23 @@ fun IndentedCodeBlockCard(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
                 ) {
                     Icon(
                         Icons.Default.Code,
                         contentDescription = null,
                         modifier = Modifier.size(14.dp),
-                        tint = Color(0xFF7AA2F7)
+                        tint = if (!bundleBadge.isNullOrBlank()) Color(0xFF9ECE6A) else Color(0xFF7AA2F7)
                     )
                     Text(
                         text = headerBadgeText,
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold,
-                        color = Color(0xFF7AA2F7)
+                        color = if (!bundleBadge.isNullOrBlank()) Color(0xFF9ECE6A) else Color(0xFF7AA2F7),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
@@ -1792,7 +1729,11 @@ fun IndentedCodeBlockCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     if (canExecute) {
-                        val blockPlayText = if (isHtmlCodeFormat(language, code)) "Play HTML" else "Play .py"
+                        val blockPlayText = when {
+                            isHtmlCodeFormat(language, code) -> "Play HTML"
+                            isPythonCodeFormat(language, code) -> "Play .py"
+                            else -> "Play JS"
+                        }
                         Surface(
                             color = Color(0xFF1F3A2D),
                             shape = RoundedCornerShape(6.dp),
@@ -1808,7 +1749,7 @@ fun IndentedCodeBlockCard(
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.PlayArrow,
-                                    contentDescription = "Ejecutar código HTML o Python",
+                                    contentDescription = "Ejecutar código",
                                     modifier = Modifier.size(13.dp),
                                     tint = Color(0xFF9ECE6A)
                                 )
@@ -1897,7 +1838,7 @@ fun IndentedCodeBlockCard(
 @Composable
 fun StreamingChatBubble(
     state: StreamingUiState,
-    onRunCode: (language: String, code: String) -> Unit = { _, _ -> }
+    onRunCode: (language: String, code: String, extraFiles: Map<String, String>) -> Unit = { _, _, _ -> }
 ) {
     val segments = remember(state.streamingText) { parseMessageSegments(state.streamingText) }
 

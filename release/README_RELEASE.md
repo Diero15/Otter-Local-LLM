@@ -1,58 +1,103 @@
-# 🦦 Otter Local LLM — APK Release (`v1.0.1-beta`)
+# 🔐 Guía de Releases y Firma Consistente — Otter Local LLM (`v1.0.2-beta`)
 
-Bienvenido a la versión **v1.0.1-beta** de **Otter Local LLM** (Application ID: `com.diero777.otterlocalllm`), compilada en modo **Release** (no debug), optimizada con firma criptográfica y lista para pruebas de campo en dispositivos Android.
+Esta guía documenta cómo mantener **siempre la misma firma criptográfica** en todos los APKs/AABs de **Otter Local LLM** (`com.diero777.otterlocalllm`) sin exponer el archivo `.jks` ni contraseñas en el repositorio.
 
 ---
 
-## 📦 Contenido de esta Entrega
+## 1. Identidad del Certificado Oficial (NO cambiar)
 
-- **APK de Producción / Release:** `release/Otter-Local-LLM-v1.0.1-beta-release.apk`
+- **Alias:** `upload`
 - **Application ID:** `com.diero777.otterlocalllm`
-- **Versión de la App:** `1.0.1-beta` (versionCode: `3`)
-- **Firma:** Certificado RSA de 2048 bits (`upload`)
-- **Tipo de Compilación:** `Release` (sin flags de debug, compatible con instalación directa en Android)
+- **Huella SHA-256 oficial:**
+  ```text
+  E9:7F:2A:39:16:1E:05:C7:BB:0B:1F:65:D6:6A:A9:5D:09:3C:AD:9C:29:92:C2:AE:68:9F:31:CE:AC:61:7E:82
+  ```
+
+El workflow `.github/workflows/android-release.yml` **fallará automáticamente** si faltan los secrets o si el APK compilado no coincide exactamente con esta huella SHA-256 (no existe fallback que genere claves nuevas).
 
 ---
 
-## 🚀 Nuevas Funcionalidades en `v1.0.1-beta`
+## 2. Convertir tu Keystore a Base64
 
-### 1. 📷 Entrada Multimodal de Imágenes & OCR
-- **Botón de Foto / OCR:** El botón de imágenes ahora permite seleccionar fotos desde la galería o capturarlas con la cámara mediante el selector nativo de Android (zero permissions).
-- **Inspección Visual y OCR:** El modelo de IA analiza la imagen adjunta para extraer texto de recibos, documentos o capturas de pantalla, describir objetos y responder preguntas sobre la fotografía.
-- **Previsualización interactiva:** Muestra una miniatura de la imagen adjunta con nombre de archivo, peso en KB y botón para retirar antes de enviar.
+En tu computadora (donde guardas tu respaldo privado de `my-upload-key.jks`), ejecuta:
 
-### 2. 🌐 Generación de Código Web Unificado (HTML + CSS + JS)
-- **Documento autocontenido:** Cuando el agente genera código frontend, estructura todo el documento (`<!DOCTYPE html>`, etiquetas `<style>` y scripts `<script>`) dentro de un único bloque de código delimitado.
-- **Ejecución Instantánea con Botón Play:** El visor interactivo HTML5 ejecuta el documento completo en un sandbox seguro con captura de consola en tiempo real y selector de pestañas (Vista Previa / Código / Consola).
+```bash
+# Linux / Git Bash / WSL:
+base64 -w0 my-upload-key.jks
 
-### 3. ☁️ Motor OpenCode Cloud AI vía API Key (Gratis, Go & Premium)
-- **Alternador Rápido:** Cambia entre el motor **Local GGUF (en RAM)** y la nube **OpenCode Cloud AI** directamente desde el control encima del teclado.
-- **Suscripciones y Tiers Soportados:**
-  - 🆓 **Tier Gratis (Sin costo):**
-    - `opencode/free` — Modelo general optimizado gratis.
-    - `google/gemini-2.0-flash-exp:free` — Razonamiento multimodal y visión.
-    - `qwen/qwen-2.5-coder-32b-instruct:free` — Especialista en código y desarrollo.
-    - `meta-llama/llama-3.2-3b-instruct:free` — Respuestas ultra rápidas.
-    - `deepseek/deepseek-r1:free` — Razonamiento analítico profundo paso a paso.
-  - ⚡ **Tier Go (Velocidad y Eficiencia):**
-    - `opencode/go`, `deepseek/deepseek-chat`, `openai/gpt-4o-mini`, `anthropic/claude-3-haiku`, `meta-llama/llama-3.3-70b-instruct`.
-  - 👑 **Tier Premium (Máxima Potencia y Razonamiento):**
-    - `opencode/premium`, `anthropic/claude-3.5-sonnet`, `openai/gpt-4o`, `openai/o1`, `google/gemini-2.0-pro-exp-02-05`.
-- **Streaming SSE en Tiempo Real:** Respuestas fluidas con contador de tokens por segundo y botón de **Detener (Stop)** en cualquier momento.
+# macOS:
+base64 -i my-upload-key.jks | tr -d '\n'
+```
 
-### 4. 🧠 Motor Local GGUF (llama.cpp JNI en RAM)
-- Carga modelos `.gguf` directamente en la RAM física del teléfono.
-- Privacidad 100% offline (sin conexión a internet requerida para inferencia local).
-- Monitoreo en vivo de RAM asignada, memoria libre del sistema y advertencias automáticas ante niveles críticos de memoria (`onTrimMemory`).
+Copia la cadena Base64 resultante en una sola línea (sin espacios ni saltos de línea).
 
 ---
 
-## 📱 Especificaciones Técnicas y Compatibilidad de Teléfonos
+## 3. Crear los 3 Secrets en GitHub
 
-| Característica | Requisito Mínimo | Requisito Recomendado (GGUF Local) | OpenCode Cloud AI |
-|---|---|---|---|
-| **Sistema Operativo** | Android 7.0 (Nougat, API 24+) | Android 11+ (API 30+) | Android 7.0+ |
-| **Arquitectura de CPU** | ARM64 (arm64-v8a) o x86_64 | ARM64 con núcleos Cortex-A77/A78/X1+ | Cualquier arquitectura |
-| **Memoria RAM** | 3 GB RAM (Modo Nube) | 6 GB a 12 GB RAM | 3 GB RAM |
-| **Espacio Libre en Disco** | 500 MB (para cache) | 4 GB a 8 GB (para modelos GGUF) | 200 MB |
-| **Procesador sugerido** | Snapdragon 680 / Helio G88 | Snapdragon 7+ Gen 2 / 8 Gen 1 / 8 Gen 2 / Dimensity 8200+ | Cualquier procesador |
+En tu repositorio de GitHub ve a:
+**Settings → Secrets and variables → Actions → New repository secret**
+
+Crea exactamente estos 3 secrets:
+
+| Nombre del Secret | Valor |
+| :--- | :--- |
+| `RELEASE_KEYSTORE_BASE64` | El texto Base64 de una sola línea generado en el paso 2 |
+| `RELEASE_STORE_PASSWORD` | La contraseña del keystore (`storePassword` de `my-upload-key.jks`) |
+| `RELEASE_KEY_PASSWORD` | La contraseña de la clave `upload` (`keyPassword` de `my-upload-key.jks`) |
+
+> **Seguridad:** Verifica que `my-upload-key.jks` NO esté en el repositorio. El archivo `.gitignore` ya bloquea `*.jks`, `*.keystore` y `app/src/main/assets/pyodide/`. Si alguna vez estuvo en Git, ejecútalo en tu repo local:
+> ```bash
+> git rm --cached my-upload-key.jks
+> git commit -m "chore: remove keystore from version control"
+> ```
+
+---
+
+## 4. Cómo Lanzar la Release `v1.0.2-beta`
+
+### Opción A — Por Tag Git (recomendada)
+```bash
+git add .
+git commit -m "release: v1.0.2-beta (Pyodide real, CodeBundler, anti-bucles y RAM dinámica)"
+git push origin main
+git tag v1.0.2-beta
+git push origin v1.0.2-beta
+# (o: git push --tags)
+```
+
+### Opción B — Manual desde GitHub Actions
+1. Ve a la pestaña **Actions** de tu repositorio.
+2. Selecciona **Build & Publish Otter Local LLM Release (v1.0.2-beta)**.
+3. Pulsa **Run workflow**, escribe `v1.0.2-beta` en `tag_name` y ejecuta.
+
+> **Nota sobre pushes a `main`/`master`:** Hacer push normal a `main` solo compila, ejecuta pruebas unitarias y sube el APK/AAB como *Artifact* (sin crear releases duplicadas). Solo los tags `v*` o `workflow_dispatch` publican en **GitHub Releases**.
+
+---
+
+## 5. Artefactos Generados
+
+Cada release adjunta exactamente dos archivos limpios (con Pyodide v0.27.7 offline ya empaquetado en `assets/pyodide/`):
+- `Otter-Local-LLM-v1.0.2-beta-release.apk`
+- `Otter-Local-LLM-v1.0.2-beta-release.aab`
+
+---
+
+## 6. Cómo Verificar la Huella del APK en tu PC o Teléfono
+
+### En PC (Android SDK `apksigner`):
+```bash
+apksigner verify --print-certs Otter-Local-LLM-v1.0.2-beta-release.apk
+```
+Comprueba que `Signer #1 certificate SHA-256 digest` sea:
+```text
+e97f2a39161e05c7bb0b1f65d66aa95d093cad9c2992c2ae689f31ceac617e82
+```
+
+### En PC (JDK `keytool` como alternativa):
+```bash
+keytool -printcert -jarfile Otter-Local-LLM-v1.0.2-beta-release.apk
+```
+
+### En Teléfono Android:
+Puedes inspeccionar el APK descargado con herramientas como **AppVerifier** o **MT Manager** (propiedades de firma → SHA-256) y confirmar que coincide con `E9:7F:2A:39:...61:7E:82`.

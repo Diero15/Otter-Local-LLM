@@ -30,7 +30,7 @@ fun SystemPromptScreen(
     inferenceConfig: InferenceConfig,
     onSelectPersona: (SystemPersona) -> Unit,
     onUpdateCustomPrompt: (String) -> Unit,
-    onUpdateConfig: (temperature: Float, maxTokens: Int, topK: Int, contextBufferSize: Int) -> Unit,
+    onUpdateConfig: (InferenceConfig) -> Unit,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -51,12 +51,12 @@ fun SystemPromptScreen(
             Spacer(modifier = Modifier.width(10.dp))
             Column {
                 Text(
-                    text = "System Prompts & Contexto",
+                    text = "System Prompts & Muestreo",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "Define la personalidad de la IA y el tamaño del buffer de memoria a corto plazo.",
+                    text = "Define la personalidad de la IA, el Modo código ejecutable y los parámetros anti-bucles de llama.cpp.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -65,7 +65,7 @@ fun SystemPromptScreen(
 
         // Lista de Perfiles Predefinidos
         Text(
-            text = "Perfiles de Personalidad",
+            text = "Perfiles de Personalidad y Plantillas",
             style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.SemiBold
         )
@@ -156,7 +156,7 @@ fun SystemPromptScreen(
             }
         }
 
-        // Hiperparámetros y Buffer de Contexto
+        // Parámetros reales de muestreo y control anti-repetición (llamacpp-kotlin:0.4.0)
         ElevatedCard(
             shape = RoundedCornerShape(16.dp),
             modifier = Modifier.fillMaxWidth()
@@ -173,107 +173,157 @@ fun SystemPromptScreen(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Parámetros de Inferencia y Memoria",
+                        text = "Parámetros de Muestreo y Anti-Bucles",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold
                     )
                 }
 
-                // Buffer de Contexto (Últimos N mensajes)
-                Column {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "Buffer de Contexto (Memoria a corto plazo)",
-                            style = MaterialTheme.typography.bodyMedium
-                        )
-                        Text(
-                            text = "${inferenceConfig.contextBufferSize} mensajes",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                    Slider(
-                        value = inferenceConfig.contextBufferSize.toFloat(),
-                        onValueChange = {
-                            onUpdateConfig(
-                                inferenceConfig.temperature,
-                                inferenceConfig.maxTokens,
-                                inferenceConfig.topK,
-                                it.roundToInt()
-                            )
-                        },
-                        valueRange = 2f..12f,
-                        steps = 9
-                    )
-                }
+                Text(
+                    text = "Al cargar modelos ≤2B se aplica automáticamente el perfil anti-bucles (repeatPenalty 1.20, temperatura 0.60, topK 30). Además el detector de bucles supervisa la salida cada 32 tokens.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
 
-                // Temperature
-                Column {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "Temperatura (Creatividad vs Precisión)",
-                            style = MaterialTheme.typography.bodyMedium
-                        )
-                        Text(
-                            text = String.format(Locale.US, "%.2f", inferenceConfig.temperature),
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
+                // Temperatura
+                ParameterSliderRow(
+                    title = "Temperatura",
+                    valueLabel = String.format(Locale.US, "%.2f", inferenceConfig.temperature),
+                    value = inferenceConfig.temperature,
+                    range = 0.0f..1.2f,
+                    onValueChange = { onUpdateConfig(inferenceConfig.copy(temperature = it)) }
+                )
+
+                // Repeat Penalty
+                ParameterSliderRow(
+                    title = "Penalización de Repetición (repeat_penalty)",
+                    valueLabel = String.format(Locale.US, "%.2f", inferenceConfig.repeatPenalty),
+                    value = inferenceConfig.repeatPenalty,
+                    range = 1.0f..1.45f,
+                    onValueChange = { onUpdateConfig(inferenceConfig.copy(repeatPenalty = it)) }
+                )
+
+                // Repeat Last N
+                ParameterSliderRow(
+                    title = "Ventana de Repetición (repeat_last_n)",
+                    valueLabel = "${inferenceConfig.repeatLastN} tokens",
+                    value = inferenceConfig.repeatLastN.toFloat(),
+                    range = 32f..256f,
+                    steps = 6,
+                    onValueChange = {
+                        val snapped = ((it / 32f).roundToInt() * 32).coerceIn(32, 256)
+                        onUpdateConfig(inferenceConfig.copy(repeatLastN = snapped))
                     }
-                    Slider(
-                        value = inferenceConfig.temperature,
-                        onValueChange = {
-                            onUpdateConfig(
-                                it,
-                                inferenceConfig.maxTokens,
-                                inferenceConfig.topK,
-                                inferenceConfig.contextBufferSize
-                            )
-                        },
-                        valueRange = 0.0f..1.2f
-                    )
-                }
+                )
+
+                // Presence Penalty
+                ParameterSliderRow(
+                    title = "Penalización de Presencia (presence_penalty)",
+                    valueLabel = String.format(Locale.US, "%.2f", inferenceConfig.presencePenalty),
+                    value = inferenceConfig.presencePenalty,
+                    range = 0.0f..1.2f,
+                    onValueChange = { onUpdateConfig(inferenceConfig.copy(presencePenalty = it)) }
+                )
+
+                // Top-K
+                ParameterSliderRow(
+                    title = "Top-K",
+                    valueLabel = "${inferenceConfig.topK}",
+                    value = inferenceConfig.topK.toFloat(),
+                    range = 5f..100f,
+                    steps = 18,
+                    onValueChange = {
+                        onUpdateConfig(inferenceConfig.copy(topK = it.roundToInt().coerceIn(1, 100)))
+                    }
+                )
+
+                // Top-P
+                ParameterSliderRow(
+                    title = "Top-P (Nucleus)",
+                    valueLabel = String.format(Locale.US, "%.2f", inferenceConfig.topP),
+                    value = inferenceConfig.topP,
+                    range = 0.5f..1.0f,
+                    onValueChange = { onUpdateConfig(inferenceConfig.copy(topP = it)) }
+                )
+
+                // Min-P
+                ParameterSliderRow(
+                    title = "Min-P",
+                    valueLabel = String.format(Locale.US, "%.2f", inferenceConfig.minP),
+                    value = inferenceConfig.minP,
+                    range = 0.0f..0.3f,
+                    onValueChange = { onUpdateConfig(inferenceConfig.copy(minP = it)) }
+                )
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+                // Buffer de Contexto
+                ParameterSliderRow(
+                    title = "Buffer de Contexto (Historial)",
+                    valueLabel = "${inferenceConfig.contextBufferSize} mensajes",
+                    value = inferenceConfig.contextBufferSize.toFloat(),
+                    range = 2f..12f,
+                    steps = 9,
+                    onValueChange = {
+                        onUpdateConfig(inferenceConfig.copy(contextBufferSize = it.roundToInt()))
+                    }
+                )
 
                 // Max Tokens
-                Column {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "Límite de Contexto / Respuesta (Max Tokens)",
-                            style = MaterialTheme.typography.bodyMedium
-                        )
-                        Text(
-                            text = "${inferenceConfig.maxTokens} tokens",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
+                ParameterSliderRow(
+                    title = "Límite de Respuesta (Max Tokens)",
+                    valueLabel = "${inferenceConfig.maxTokens} tokens",
+                    value = inferenceConfig.maxTokens.toFloat(),
+                    range = 256f..2048f,
+                    steps = 13,
+                    onValueChange = {
+                        val snapped = ((it / 128f).roundToInt() * 128).coerceIn(256, 2048)
+                        onUpdateConfig(inferenceConfig.copy(maxTokens = snapped))
                     }
-                    Slider(
-                        value = inferenceConfig.maxTokens.toFloat(),
-                        onValueChange = {
-                            onUpdateConfig(
-                                inferenceConfig.temperature,
-                                (it / 128f).roundToInt() * 128,
-                                inferenceConfig.topK,
-                                inferenceConfig.contextBufferSize
-                            )
-                        },
-                        valueRange = 256f..2048f,
-                        steps = 13
-                    )
-                }
+                )
+
+                Text(
+                    text = "Nota técnica: todos estos parámetros se envían a llama.cpp vía LlamaAndroid.launchCompletion. El parámetro dry_multiplier no está expuesto en llamacpp-kotlin:0.4.0.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
+    }
+}
+
+@Composable
+private fun ParameterSliderRow(
+    title: String,
+    valueLabel: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    steps: Int = 0,
+    onValueChange: (Float) -> Unit
+) {
+    Column {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = valueLabel,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
+        Slider(
+            value = value.coerceIn(range.start, range.endInclusive),
+            onValueChange = onValueChange,
+            valueRange = range,
+            steps = steps
+        )
     }
 }

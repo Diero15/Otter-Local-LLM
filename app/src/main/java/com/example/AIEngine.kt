@@ -31,6 +31,12 @@ class AIEngine(private val context: Context) {
     private var activeConfig: InferenceConfig = InferenceConfig()
 
     @Volatile
+    private var activeDynamicContextLen: Int = 2048
+
+    @Volatile
+    private var activeModelIdForSession: String? = null
+
+    @Volatile
     private var tokenListener: ((String, Boolean) -> Unit)? = null
 
     val isLoaded: Boolean
@@ -44,6 +50,13 @@ class AIEngine(private val context: Context) {
 
     val isGenerating: Boolean
         get() = isGeneratingAtomic.get()
+
+    val currentDynamicContextLength: Int
+        get() = activeDynamicContextLen
+
+    fun updateActiveConfig(config: InferenceConfig) {
+        activeConfig = config
+    }
 
     private fun isFileGgufFormat(file: File): Boolean {
         if (file.name.endsWith(".gguf", ignoreCase = true)) return true
@@ -60,11 +73,91 @@ class AIEngine(private val context: Context) {
     }
 
     /**
-     * Inicializa de forma segura un modelo .gguf (vía llama.cpp JNI en RAM) o un modelo .bin/.task (vía MediaPipe).
+     * Calcula dinámicamente `contextLength` (`n_ctx`) según la RAM disponible real (`ActivityManager.MemoryInfo`)
+     * y el tamaño en disco del modelo GGUF.
+     */
+    fun computeDynamicContextLength(modelFileSizeMb: Long): Int {
+        val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        activityManager.getMemoryInfo(memInfo)
+
+        val mb = 1024L * 1024L
+        val availRamMb = memInfo.availMem / mb
+        val thresholdMb = memInfo.threshold / mb
+
+        if (memInfo.lowMemory || availRamMb <= thresholdMb + 350L) {
+            return 512
+        }
+
+        // Con use_mmap=true el working set en RAM física suele rondar ~60-75% del archivo + caché KV + margen OS
+        val estimatedWorkingWeightsMb = (modelFileSizeMb * 0.65).toLong()
+        val safetyMarginMb = (thresholdMb + 256L).coerceAtLeast(384L)
+        val headroomMb = availRamMb - estimatedWorkingWeightsMb - safetyMarginMb
+
+        return when {
+            headroomMb < 250L -> 512
+            headroomMb < 650L -> 1024
+            headroomMb < 1400L -> 2048
+            headroomMb < 2400L -> 3072
+            else -> 4096
+        }
+    }
+
+    private fun estimateKvCacheMb(modelFileSizeMb: Long, contextLength: Int): Long {
+        if (modelFileSizeMb <= 0L || contextLength <= 0) return 0L
+        // Estimación realista para caché KV f16 (llamacpp-kotlin:0.4.0 no expone cache_type_k/v):
+        // ~18 MB por 1K tokens en modelos <= 400 MB, ~42 MB en ~1B, ~88 MB en ~2B-3B, ~140 MB en >= 4B.
+        val mbPer1kTokens = when {
+            modelFileSizeMb <= 200L -> 14.0
+            modelFileSizeMb <= 550L -> 24.0
+            modelFileSizeMb <= 1250L -> 48.0
+            modelFileSizeMb <= 2200L -> 88.0
+            else -> 140.0
+        }
+        return ((contextLength / 1024.0) * mbPer1kTokens).toLong().coerceAtLeast(8L)
+    }
+
+    private fun sessionFileFor(modelId: String): File {
+        val safeName = modelId.replace(Regex("""[^a-zA-Z0-9._-]"""), "_")
+        val dir = File(context.cacheDir, "llama_sessions")
+        if (!dir.exists()) dir.mkdirs()
+        return File(dir, "session_$safeName.bin")
+    }
+
+    fun hasSessionCache(modelId: String?): Boolean {
+        if (modelId.isNullOrBlank()) return false
+        val f = sessionFileFor(modelId)
+        return f.exists() && f.length() > 0L
+    }
+
+    /**
+     * Guarda el estado de contexto KV en `cacheDir` antes de descargar el modelo por RAM baja o segundo plano.
+     */
+    suspend fun saveSessionToCache(modelId: String?): Boolean = engineMutex.withLock {
+        if (!isGgufActive || modelId.isNullOrBlank() || !ggufEngine.isNativeReady) return@withLock false
+        val file = sessionFileFor(modelId)
+        ggufEngine.saveSessionState(file)
+    }
+
+    /**
+     * Restaura el estado de contexto KV desde `cacheDir` al recargar el modelo.
+     */
+    suspend fun restoreSessionFromCache(modelId: String?): Boolean = engineMutex.withLock {
+        if (!isGgufActive || modelId.isNullOrBlank() || !ggufEngine.isNativeReady) return@withLock false
+        val file = sessionFileFor(modelId)
+        if (!file.exists() || file.length() == 0L) return@withLock false
+        ggufEngine.loadSessionState(file)
+    }
+
+    /**
+     * Inicializa de forma segura un modelo .gguf (vía llama.cpp JNI con mmap y contexto dinámico)
+     * o un modelo .bin/.task (vía MediaPipe).
      */
     suspend fun initEngineSafe(
         modelFile: File,
-        config: InferenceConfig = activeConfig
+        config: InferenceConfig = activeConfig,
+        modelId: String? = null,
+        restoreCachedSession: Boolean = false
     ): Result<String> = engineMutex.withLock {
         return try {
             if (!modelFile.exists() || modelFile.length() == 0L) {
@@ -82,13 +175,25 @@ class AIEngine(private val context: Context) {
             System.gc()
 
             if (isFileGgufFormat(modelFile)) {
-                val contextLen = config.maxTokens.coerceIn(1024, 4096)
-                val header = ggufEngine.loadGgufModelSuspend(modelFile, contextLen)
+                val fileSizeMb = (modelFile.length() / (1024L * 1024L)).coerceAtLeast(1L)
+                val dynamicCtx = computeDynamicContextLength(fileSizeMb)
+                val header = ggufEngine.loadGgufModelSuspend(modelFile, dynamicCtx)
                 activeModelPath = modelFile.absolutePath
                 activeConfig = config
+                activeDynamicContextLen = dynamicCtx
+                activeModelIdForSession = modelId
                 isGgufActive = true
+
+                var sessionNote = ""
+                if (restoreCachedSession && !modelId.isNullOrBlank()) {
+                    val file = sessionFileFor(modelId)
+                    if (file.exists() && file.length() > 0L && ggufEngine.loadSessionState(file)) {
+                        sessionNote = " • Sesión KV restaurada"
+                    }
+                }
+
                 Result.success(
-                    "llama.cpp JNI • GGUF v${header.version} (${header.architecture.uppercase()}) • ${header.tensorCount} tensores • ${header.fileSizeMb} MB en RAM"
+                    "llama.cpp JNI (mmap) • GGUF v${header.version} (${header.architecture.uppercase()}) • ctx=$dynamicCtx • ${header.fileSizeMb} MB$sessionNote"
                 )
             } else {
                 val options = LlmInference.LlmInferenceOptions.builder()
@@ -107,6 +212,8 @@ class AIEngine(private val context: Context) {
                 llmInference = LlmInference.createFromOptions(context.applicationContext, options)
                 activeModelPath = modelFile.absolutePath
                 activeConfig = config
+                activeDynamicContextLen = config.maxTokens
+                activeModelIdForSession = modelId
                 isGgufActive = false
                 Result.success("MediaPipe GenAI Engine (${modelFile.name})")
             }
@@ -114,7 +221,7 @@ class AIEngine(private val context: Context) {
             close()
             Result.failure(
                 IllegalStateException(
-                    "Memoria RAM insuficiente al cargar ${modelFile.name}. Usa un modelo más ligero (ej. SmolLM2 135M o Qwen 0.5B).",
+                    "Memoria RAM insuficiente al cargar ${modelFile.name}. Usa un modelo más ligero (ej. SmolLM2 135M o Qwen 0.5B Q4_K_M).",
                     oom
                 )
             )
@@ -132,6 +239,10 @@ class AIEngine(private val context: Context) {
 
     fun generateResponseStreaming(
         prompt: String,
+        stopSequences: List<String> = GGUFEngine.defaultStopSequences,
+        onStreamReset: () -> Unit = {},
+        onStreamReplace: (String) -> Unit = {},
+        onLoopNotice: (String) -> Unit = {},
         onTokenReceived: (token: String, done: Boolean) -> Unit
     ) {
         if (!isGeneratingAtomic.compareAndSet(false, true)) {
@@ -151,7 +262,14 @@ class AIEngine(private val context: Context) {
             return
         }
 
-        ggufEngine.generateStreaming(prompt, activeConfig) { token, done ->
+        ggufEngine.generateStreaming(
+            rawContextualPrompt = prompt,
+            config = activeConfig,
+            stopSequences = stopSequences,
+            onStreamReset = onStreamReset,
+            onStreamReplace = onStreamReplace,
+            onLoopNotice = onLoopNotice
+        ) { token, done ->
             if (done) {
                 isGeneratingAtomic.set(false)
             }
@@ -170,7 +288,11 @@ class AIEngine(private val context: Context) {
         ggufEngine.stopGeneration()
     }
 
-    suspend fun unloadModelSafe() = engineMutex.withLock {
+    suspend fun unloadModelSafe(saveSessionForModelId: String? = null) = engineMutex.withLock {
+        if (isGgufActive && !saveSessionForModelId.isNullOrBlank() && ggufEngine.isNativeReady) {
+            val file = sessionFileFor(saveSessionForModelId)
+            ggufEngine.saveSessionState(file)
+        }
         close()
     }
 
@@ -199,8 +321,11 @@ class AIEngine(private val context: Context) {
         val availRamMb = memInfo.availMem / mb
         val thresholdMb = memInfo.threshold / mb
 
-        val ggufMappedMb = ggufEngine.loadedHeader?.fileSizeMb ?: 0L
-        val nativeHeapMb = (Debug.getNativeHeapAllocatedSize() / mb).coerceAtLeast(ggufMappedMb)
+        val ggufHeader = ggufEngine.loadedHeader
+        val ggufMappedMb = ggufHeader?.fileSizeMb ?: 0L
+        val nativeHeapMb = (Debug.getNativeHeapAllocatedSize() / mb).coerceAtLeast(
+            if (isLoaded) (ggufMappedMb * 0.65).toLong() else 0L
+        )
         val runtime = Runtime.getRuntime()
         val jvmUsedMb = (runtime.totalMemory() - runtime.freeMemory()) / mb
         val jvmMaxMb = runtime.maxMemory() / mb
@@ -213,6 +338,10 @@ class AIEngine(private val context: Context) {
             0f
         }
 
+        val currentCtx = if (isLoaded) activeDynamicContextLen else computeDynamicContextLength(ggufMappedMb.coerceAtLeast(400L))
+        val estimatedKvMb = if (isLoaded) estimateKvCacheMb(ggufMappedMb, currentCtx) else 0L
+        val safetyMarginMb = (thresholdMb + 256L).coerceAtLeast(384L)
+
         return MemorySnapshot(
             totalDeviceRamMb = totalRamMb,
             availableDeviceRamMb = availRamMb,
@@ -221,7 +350,13 @@ class AIEngine(private val context: Context) {
             nativeHeapAllocatedMb = nativeHeapMb,
             jvmHeapUsedMb = jvmUsedMb,
             jvmHeapMaxMb = jvmMaxMb,
-            freeStorageGb = freeStorageGb
+            freeStorageGb = freeStorageGb,
+            dynamicContextLength = currentCtx,
+            estimatedMmapWeightsMb = ggufMappedMb,
+            estimatedKvCacheMb = estimatedKvMb,
+            estimatedSafetyMarginMb = safetyMarginMb,
+            useMmapEnabled = ggufHeader?.useMmap ?: true,
+            hasSavedSessionCache = hasSessionCache(activeModelIdForSession)
         )
     }
 }

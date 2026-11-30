@@ -56,7 +56,8 @@ enum class PromptTemplateFormat {
     CHATML,
     LLAMA3,
     GEMMA,
-    PHI3
+    PHI3,
+    MISTRAL
 }
 
 /**
@@ -197,8 +198,59 @@ data class InferenceConfig(
     val maxTokens: Int = 1024,
     val temperature: Float = 0.7f,
     val topK: Int = 40,
+    val topP: Float = 0.9f,
+    val minP: Float = 0.05f,
+    val repeatPenalty: Float = 1.15f,
+    val repeatLastN: Int = 128,
+    val presencePenalty: Float = 0.0f,
     val contextBufferSize: Int = 6
-)
+) {
+    companion object {
+        /**
+         * Detecta si un modelo es pequeño (<= 2B parámetros) por su nombre o tamaño en disco.
+         */
+        fun isSmallModelUnder2B(name: String, fileName: String, estimatedSizeMb: Int): Boolean {
+            val text = "$name $fileName".lowercase()
+            val bigMarkers = listOf("3b", "3.8b", "4b", "7b", "8b", "9b", "12b", "14b", "32b", "70b")
+            if (bigMarkers.any { Regex("""(?<![0-9.])${Regex.escape(it)}(?![0-9])""").containsMatchIn(text) }) {
+                return false
+            }
+            val smallMarkers = listOf("135m", "360m", "0.5b", "0.6b", "1b", "1.1b", "1.5b", "1.7b", "2b")
+            if (smallMarkers.any { Regex("""(?<![0-9.])${Regex.escape(it)}(?![0-9])""").containsMatchIn(text) }) {
+                return true
+            }
+            return estimatedSizeMb in 1..1850
+        }
+
+        /**
+         * Aplica perfil anti-bucles automático para modelos <= 2B:
+         * repeatPenalty = 1.2, temperature = 0.6, topK = 30.
+         */
+        fun profileForModel(spec: EdgeModelSpec, current: InferenceConfig = InferenceConfig()): InferenceConfig {
+            return if (isSmallModelUnder2B(spec.name, spec.fileName, spec.estimatedSizeMb)) {
+                current.copy(
+                    temperature = 0.6f,
+                    topK = 30,
+                    topP = 0.9f,
+                    minP = 0.05f,
+                    repeatPenalty = 1.2f,
+                    repeatLastN = 128,
+                    presencePenalty = 0.1f
+                )
+            } else {
+                current.copy(
+                    temperature = 0.7f,
+                    topK = 40,
+                    topP = 0.9f,
+                    minP = 0.05f,
+                    repeatPenalty = 1.15f,
+                    repeatLastN = 128,
+                    presencePenalty = 0.0f
+                )
+            }
+        }
+    }
+}
 
 data class MemorySnapshot(
     val totalDeviceRamMb: Long = 0L,
@@ -209,7 +261,13 @@ data class MemorySnapshot(
     val jvmHeapUsedMb: Long = 0L,
     val jvmHeapMaxMb: Long = 0L,
     val freeStorageGb: Float = 0f,
-    val activeStoragePath: String = ""
+    val activeStoragePath: String = "",
+    val dynamicContextLength: Int = 0,
+    val estimatedMmapWeightsMb: Long = 0L,
+    val estimatedKvCacheMb: Long = 0L,
+    val estimatedSafetyMarginMb: Long = 0L,
+    val useMmapEnabled: Boolean = true,
+    val hasSavedSessionCache: Boolean = false
 ) {
     val usedDeviceRamMb: Long
         get() = (totalDeviceRamMb - availableDeviceRamMb).coerceAtLeast(0L)
@@ -361,6 +419,14 @@ object EdgeModelCatalog {
             badge = "Universal",
             systemInstruction = "Eres un asistente de inteligencia artificial útil, culto y versátil. Respondes en español con claridad y precisión sobre cualquier tema. Si escribes código en cualquier lenguaje de programación, usa bloques Markdown (```lenguaje) y mantén estrictamente las sangrías de 4 espacios para conservar la estructura.",
             recommendedTemperature = 0.7f
+        ),
+        SystemPersona(
+            id = "executable_code_mode",
+            title = "Modo código ejecutable",
+            subtitle = "Optimizado para modelos 1B–4B: entrega HTML completo en un solo bloque o Python listo para Pyodide.",
+            badge = "▶ Ejecutable",
+            systemInstruction = "Cuando escribas una página web, entrega UN SOLO bloque ```html con el documento COMPLETO (<!DOCTYPE html>, <style> y <script> dentro). Nunca separes CSS o JS en otros bloques.\nCuando escribas Python, entrega UN SOLO bloque ```python completo y ejecutable, que imprima el resultado con print().\nNo expliques antes del código. Cierra siempre el bloque con ```.",
+            recommendedTemperature = 0.4f
         ),
         SystemPersona(
             id = "polyglot_coder",
@@ -562,31 +628,105 @@ object EdgeModelCatalog {
     )
 
     private const val CODE_INDENTATION_RULE =
-        "\n\n[REGLAS ESTRICTAS DE CÓDIGO]:\n" +
-        "1. Sangría: Usa siempre sangría limpia de 4 espacios ('    ') en cada bloque o función.\n" +
-        "2. DOCUMENTO WEB COMPLETO EN UN SOLO MENSAJE: Si generas código HTML, web o interactivo, NUNCA dividas el código en archivos separados (CSS o JS externos). DEBES generar SIEMPRE un único documento HTML5 autocontenido (con <!DOCTYPE html>, <html>, <head>, <style>...</style>, <body>, <script>...</script>) dentro de un ÚNICO bloque ```html ... ``` para que el visor integrado pueda ejecutar todo el documento de inmediato con todos sus estilos y funcionalidades intactas.\n" +
-        "3. ANÁLISIS DE IMÁGENES / OCR: Si el usuario adjunta una foto o imagen, inspecciona minuciosamente el contenido visual: extrae cualquier texto escrito visible (OCR), describe objetos, colores, diagramas o resuelve lo que solicite el usuario sobre la imagen."
+        "\n\nCuando escribas una página web, entrega UN SOLO bloque ```html con el documento COMPLETO (<!DOCTYPE html>, <style> y <script> dentro). Nunca separes CSS o JS en otros bloques.\n" +
+        "Cuando escribas Python, entrega UN SOLO bloque ```python completo y ejecutable, que imprima el resultado con print().\n" +
+        "No expliques antes del código. Cierra siempre el bloque con ```."
 
+    /**
+     * Infiere el template de chat correcto según la arquitectura GGUF o nombre del modelo.
+     */
+    fun inferPromptFormat(nameOrArch: String, fallback: PromptTemplateFormat = PromptTemplateFormat.CHATML): PromptTemplateFormat {
+        val lower = nameOrArch.lowercase()
+        return when {
+            "gemma" in lower -> PromptTemplateFormat.GEMMA
+            "phi" in lower -> PromptTemplateFormat.PHI3
+            "mistral" in lower || "mixtral" in lower -> PromptTemplateFormat.MISTRAL
+            "llama-3" in lower || "llama3" in lower || "llama_3" in lower -> PromptTemplateFormat.LLAMA3
+            "qwen" in lower || "smollm" in lower || "deepseek" in lower || "yi" in lower -> PromptTemplateFormat.CHATML
+            else -> fallback
+        }
+    }
+
+    /**
+     * Stop sequences nativas del template de chat del modelo (evita que continúe simulando turnos o entre en bucle).
+     */
+    fun stopSequencesFor(format: PromptTemplateFormat): List<String> {
+        val primary = when (format) {
+            PromptTemplateFormat.CHATML -> listOf("<|im_end|>", "<|im_start|>", "<|endoftext|>")
+            PromptTemplateFormat.LLAMA3 -> listOf("<|eot_id|>", "<|end_of_text|>", "<|start_header_id|>")
+            PromptTemplateFormat.GEMMA -> listOf("<end_of_turn>", "<start_of_turn>", "<eos>")
+            PromptTemplateFormat.PHI3 -> listOf("<|end|>", "<|user|>", "<|endoftext|>")
+            PromptTemplateFormat.MISTRAL -> listOf("</s>", "[INST]", "[/INST]")
+        }
+        return (primary + listOf("<|im_end|>", "<end_of_turn>", "</s>", "<|eot_id|>", "<|end|>", "<|endoftext|>")).distinct()
+    }
+
+    /**
+     * Construye el prompt contextual aplicando el template correcto por familia de modelo
+     * y recortando el historial con una ventana deslizante + resumen compacto para no exceder `maxContextTokens`.
+     */
     fun buildContextualPrompt(
         format: PromptTemplateFormat,
         systemPrompt: String,
         contextHistory: List<ChatMessageEntity>,
         currentUserMessage: String,
-        maxContextMessages: Int = 6
+        maxContextMessages: Int = 6,
+        maxContextTokens: Int = 2048
     ): String {
-        val recentHistory = contextHistory
-            .filter { it.content.isNotBlank() && !it.content.startsWith("¡Hola!") }
-            .takeLast(maxContextMessages)
+        val validHistory = contextHistory.filter {
+            it.content.isNotBlank() && !it.content.startsWith("¡Hola!")
+        }
 
-        val effectiveSystemPrompt = (systemPrompt.trim() + CODE_INDENTATION_RULE).trim()
+        val effectiveSystemPrompt = if (systemPrompt.contains("UN SOLO bloque ```html")) {
+            systemPrompt.trim()
+        } else {
+            (systemPrompt.trim() + CODE_INDENTATION_RULE).trim()
+        }
+
+        // Presupuesto aproximado en caracteres (~3.5 chars/token, dejando ~40% libre para la respuesta)
+        val totalPromptBudgetChars = ((maxContextTokens * 0.60f) * 3.5f).toInt().coerceAtLeast(900)
+        val reservedChars = effectiveSystemPrompt.length + currentUserMessage.length + 220
+        val historyBudgetChars = (totalPromptBudgetChars - reservedChars).coerceAtLeast(240)
+
+        val candidateWindow = validHistory.takeLast(maxContextMessages)
+        val selectedHistory = mutableListOf<ChatMessageEntity>()
+        var usedChars = 0
+        for (msg in candidateWindow.asReversed()) {
+            val trimmedContent = msg.content.trim().take(900)
+            val cost = trimmedContent.length + 32
+            if (selectedHistory.isNotEmpty() && usedChars + cost > historyBudgetChars) {
+                break
+            }
+            selectedHistory.add(0, msg.copy(content = trimmedContent))
+            usedChars += cost
+        }
+
+        // Resumen compacto de turnos antiguos omitidos para mantener continuidad sin llenar la caché KV
+        val omittedCount = (validHistory.size - selectedHistory.size).coerceAtLeast(0)
+        val omittedSummary = if (omittedCount > 0) {
+            val omittedTopics = validHistory.take(omittedCount)
+                .filter { it.isUser }
+                .takeLast(3)
+                .map { it.content.replace("\n", " ").trim().take(70) }
+                .filter { it.isNotBlank() }
+            if (omittedTopics.isNotEmpty()) {
+                "\n[Resumen breve de $omittedCount mensajes previos omitidos: ${omittedTopics.joinToString(" | ")}]"
+            } else {
+                ""
+            }
+        } else {
+            ""
+        }
+
+        val finalSystem = (effectiveSystemPrompt + omittedSummary).trim()
 
         return when (format) {
             PromptTemplateFormat.CHATML -> buildString {
-                if (effectiveSystemPrompt.isNotBlank()) {
+                if (finalSystem.isNotBlank()) {
                     append("<|im_start|>system\n")
-                    append(effectiveSystemPrompt).append("<|im_end|>\n")
+                    append(finalSystem).append("<|im_end|>\n")
                 }
-                for (msg in recentHistory) {
+                for (msg in selectedHistory) {
                     val role = if (msg.isUser) "user" else "assistant"
                     append("<|im_start|>").append(role).append("\n")
                     append(msg.content.trim()).append("<|im_end|>\n")
@@ -597,13 +737,13 @@ object EdgeModelCatalog {
             }
 
             PromptTemplateFormat.GEMMA -> buildString {
-                if (effectiveSystemPrompt.isNotBlank()) {
+                if (finalSystem.isNotBlank()) {
                     append("<start_of_turn>user\n")
-                    append("[Instrucción del Sistema]: ").append(effectiveSystemPrompt).append("\n")
+                    append("[Instrucción del Sistema]: ").append(finalSystem).append("\n")
                     append("<end_of_turn>\n")
                     append("<start_of_turn>model\nEntendido.<end_of_turn>\n")
                 }
-                for (msg in recentHistory) {
+                for (msg in selectedHistory) {
                     val role = if (msg.isUser) "user" else "model"
                     append("<start_of_turn>").append(role).append("\n")
                     append(msg.content.trim()).append("\n")
@@ -616,11 +756,12 @@ object EdgeModelCatalog {
             }
 
             PromptTemplateFormat.LLAMA3 -> buildString {
-                if (effectiveSystemPrompt.isNotBlank()) {
-                    append("<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n")
-                    append(effectiveSystemPrompt).append("<|eot_id|>")
+                append("<|begin_of_text|>")
+                if (finalSystem.isNotBlank()) {
+                    append("<|start_header_id|>system<|end_header_id|>\n\n")
+                    append(finalSystem).append("<|eot_id|>")
                 }
-                for (msg in recentHistory) {
+                for (msg in selectedHistory) {
                     val role = if (msg.isUser) "user" else "assistant"
                     append("<|start_header_id|>").append(role).append("<|end_header_id|>\n\n")
                     append(msg.content.trim()).append("<|eot_id|>")
@@ -631,16 +772,38 @@ object EdgeModelCatalog {
             }
 
             PromptTemplateFormat.PHI3 -> buildString {
-                if (effectiveSystemPrompt.isNotBlank()) {
+                if (finalSystem.isNotBlank()) {
                     append("<|system|>\n")
-                    append(effectiveSystemPrompt).append("<|end|>\n")
+                    append(finalSystem).append("<|end|>\n")
                 }
-                for (msg in recentHistory) {
+                for (msg in selectedHistory) {
                     val tag = if (msg.isUser) "<|user|>" else "<|assistant|>"
                     append(tag).append("\n").append(msg.content.trim()).append("<|end|>\n")
                 }
                 append("<|user|>\n").append(currentUserMessage.trim()).append("<|end|>\n")
                 append("<|assistant|>\n")
+            }
+
+            PromptTemplateFormat.MISTRAL -> buildString {
+                append("<s>")
+                var systemInjected = false
+                for (msg in selectedHistory) {
+                    if (msg.isUser) {
+                        append("[INST] ")
+                        if (!systemInjected && finalSystem.isNotBlank()) {
+                            append(finalSystem).append("\n\n")
+                            systemInjected = true
+                        }
+                        append(msg.content.trim()).append(" [/INST]")
+                    } else {
+                        append(" ").append(msg.content.trim()).append("</s>")
+                    }
+                }
+                append("[INST] ")
+                if (!systemInjected && finalSystem.isNotBlank()) {
+                    append(finalSystem).append("\n\n")
+                }
+                append(currentUserMessage.trim()).append(" [/INST]")
             }
         }
     }

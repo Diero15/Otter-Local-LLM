@@ -16,3 +16,11 @@
 local.properties
 .env
 debug.keystore
+*.jks
+*.keystore
+app/src/main/assets/pyodide/
+*.apk
+*.aab
+release/*.apk
+release/*.aab
+
