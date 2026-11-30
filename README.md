@@ -1,16 +1,16 @@
-# 🦦 Otter Local LLM (`v1.0.0-beta.1`)
+# 🦦 Otter Local LLM (`v1.0.2-beta`)
 
 <p align="center">
   <img src="public/assets/aistudio/otterLLMblanco_af27c1ec.png" alt="Otter Local LLM Logo" width="160" />
 </p>
 
 <p align="center">
-  <b>Estudio de Inteligencia Artificial Local (Edge AI) para Android</b><br/>
-  Ejecuta modelos <b>GGUF</b> y <b>MediaPipe</b> directamente en tu teléfono, 100% privado, con visor de ejecución en vivo para <b>HTML5</b> y <b>Python (.py)</b>.
+  <b>Estudio de Inteligencia Artificial Local (Edge AI) & OpenCode Cloud para Android</b><br/>
+  Ejecuta modelos <b>GGUF</b> localmente en RAM mediante <code>llama.cpp</code> (con <code>mmap</code> y anti-bucles) o conecta <b>OpenCode Cloud AI</b>, con visor en vivo de <b>HTML5+CSS+JS</b> y <b>Python real (Pyodide WASM offline)</b>.
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Estado-BETA%20(Testing)-f59e0b?style=for-the-badge" alt="Estado Beta" />
+  <img src="https://img.shields.io/badge/Versi%C3%B3n-v1.0.2--beta-f59e0b?style=for-the-badge" alt="Versión v1.0.2-beta" />
   <img src="https://img.shields.io/badge/Build-Release%20APK-10b981?style=for-the-badge" alt="Build Release" />
   <img src="https://img.shields.io/badge/Android-7.0%2B%20(API%2024%2B)-3ddc84?style=for-the-badge&logo=android&logoColor=white" alt="Android 7.0+" />
   <img src="https://img.shields.io/badge/Package-com.diero777.otterlocalllm-0ea5e9?style=for-the-badge" alt="Package ID" />
@@ -18,122 +18,56 @@
 
 ---
 
-## ⚠️ Aviso Importante: Versión BETA para Pruebas (Testing)
+## 🌟 Novedades Principales en `v1.0.2-beta`
 
-> **Estado actual del proyecto:** **Otter Local LLM (`v1.0.0-beta.1`)** es una versión **Beta pública de pruebas**.  
-> Su propósito principal es validar el rendimiento de inferencia local en procesadores móviles ARM64, medir el consumo real de memoria RAM con distintos niveles de cuantización (`Q2_K`, `Q4_K_M`, `Q8_0`) y probar la ejecución interactiva de código en diferentes dispositivos Android.
->
-> **Importante sobre la distribución:** Esta aplicación se distribuye y publica en compilación **`Release`** (optimizada, sin sobrecarga de depuración `debug`) para ofrecer mediciones reales de velocidad de generación de tokens y uso de memoria RAM.
+1. **Python real offline con Pyodide (CPython WebAssembly) + Auto-Bundler Web (`CodeBundler`):**
+   - Ejecución real de Python 3 (stdlib, diccionarios, clases, comprensiones, `input()`, tracebacks reales en rojo y proyectos multi-archivo) usando Pyodide `v0.27.7` servido offline vía `WebViewAssetLoader`.
+   - Límite de tiempo de 20 segundos y botón **Detener** con recreación de WebView para proteger la app ante bucles infinitos.
+   - Parser Markdown robusto (```` ``` ```` y `~~~`, bloques sin cerrar y lenguaje + nombre de archivo) y empaquetador automático que combina HTML + CSS + JS separados en un único paquete ejecutable (`HTML+CSS+JS combinado`).
+   - Nueva plantilla **"Modo código ejecutable"** optimizada para modelos de 1B–4B.
 
----
+2. **Protección Anti-Bucles en 2 Capas:**
+   - **Capa 1 (llama.cpp JNI):** Parámetros reales de muestreo configurables en UI (`temperature`, `topK`, `topP`, `minP`, `repeatPenalty`, `repeatLastN`, `presencePenalty`), perfil automático anti-bucles para modelos ≤2B (`repeatPenalty=1.20`, `temp=0.60`, `topK=30`) y *stop sequences* por familia de modelo (`ChatML`, `Llama 3`, `Gemma`, `Phi-3`, `Mistral`).
+   - **Capa 2 (`LoopDetector` independiente):** Revisa la salida cada ~32 tokens, corta bucles de repetición, recorta el texto repetido y reintenta automáticamente una vez con mayor penalización.
 
-## 🧠 ¿Qué es y qué hace Otter Local LLM?
+3. **Gestión Realista de RAM:**
+   - Carga GGUF con `use_mmap=true` y `use_mlock=false`.
+   - Cálculo dinámico de ventana de contexto (`n_ctx` entre 512 y 4096) según `ActivityManager.MemoryInfo` y tamaño del modelo, con recorte deslizante del historial.
+   - Descarga proactiva ante `onTrimMemory(LOW/CRITICAL)` o tras 2 minutos en segundo plano, guardando la sesión KV en `cacheDir` y recargando bajo demanda al volver.
+   - Monitor de RAM con desglose estimado (**Pesos mmap + Caché KV + Margen OS/LMK**) y explicación transparente sobre *"RAM Plus / RAM expandible"*.
 
-**Otter Local LLM** es una aplicación Android desarrollada en **Kotlin** y **Jetpack Compose (Material Design 3)** diseñada para descargar, gestionar y ejecutar Grandes Modelos de Lenguaje (LLMs) directamente en el hardware del dispositivo (*On-Device Edge AI*), sin depender de servidores externos ni suscripciones.
-
-### Características Principales
-
-1. **Inferencia Local Multimotor (`GGUF` & `MediaPipe`):**
-   - Soporte para modelos en formato **`.gguf`** (arquitecturas Llama 3, Qwen 2.5, Gemma 2, Phi-3.5, DeepSeek, Mistral, TinyLlama) y paquetes **`.task` / `.bin` / `.litertlm` / `.tflite`**.
-   - Inspección real de cabeceras binarias GGUF (arquitectura, cuantización, tensores y longitud de contexto).
-   - Generación de respuestas en *streaming* token por token con métricas de velocidad en vivo (**tokens/seg**).
-
-2. **Tienda de Modelos Integrada + Buscador de Hugging Face en Vivo:**
-   - Catálogo curado clasificado por capacidades:
-     - **Solo Texto:** Conversación, resumen, redacción y preguntas generales.
-     - **Texto + Código:** Especializados en programación **HTML5** y **Python (`.py`)**.
-     - **Texto + Imagen:** Asistentes enfocados en diseño visual, diagramas SVG y generación en Canvas.
-   - **Explorador directo de Hugging Face:** Busca cualquier repositorio GGUF en tiempo real, inspecciona el peso exacto de cada archivo cuantizado (`Q2_K`, `Q3_K_M`, `Q4_K_M`, `Q5_K_M`, `Q8_0`) y descárgalo con soporte de reanudación (`HTTP Range`).
-
-3. **Almacenamiento Flexible (Memoria Interna o Tarjeta SD) y Escáner Local:**
-   - Permite elegir entre **Almacenamiento Interno** o **Tarjeta MicroSD**.
-   - Escáner automático de la carpeta `Descargas` (`Downloads`) y selector de archivos para importar modelos `.gguf` ya descargados en el teléfono sin duplicar espacio.
-
-4. **Botón `▶ Play` con Visor de Ejecución para HTML y Python (`.py`):**
-   - Cuando la IA genera código en el chat, **Otter Local LLM** detecta automáticamente los bloques ejecutables y habilita el botón **`▶ Play`** exclusivamente para:
-     - **HTML (`HTML5`):** Abre un visor web interactivo para renderizar e interactuar con la página, calculadora o interfaz generada en tiempo real.
-     - **Python (`.py`):** Ejecuta el script en el motor Python integrado y muestra la salida estándar (`stdout`) y errores en una consola interactiva.
-   - Incluye botones rápidos para **Copiar** cualquier mensaje o bloque de código y **Editar** mensajes enviados para regenerar respuestas.
-
-5. **Herramientas Avanzadas en el Botón de Prompt (`+`):**
-   - **Adjuntar Archivos Ligeros (hasta 512 KB):** Adjunta archivos `.txt`, `.md`, `.py`, `.html`, `.json`, `.csv`, `.xml` o `.kt` para que el modelo local los analice, resuma o corrija.
-   - **Búsqueda Rápida en Internet (Opcional):** Enriquecimiento de contexto consultando fuentes abiertas (Wikipedia ES + DuckDuckGo) antes de responder.
-   - **Modo Generación de Imágenes:** Síntesis visual local con previsualización instantánea en el chat y botón para **guardar en la Galería (`.png`)**.
-   - **Cambio Rápido de Personalidad (System Prompt):** Alterna entre *Asistente General*, *Programador Experto*, *Profesor Didáctico*, *Escritor Creativo* o tu propio prompt personalizado.
-
-6. **Monitor de RAM en Tiempo Real y Autolimpieza (`onTrimMemory`):**
-   - Panel dedicado para supervisar la RAM libre, usada y ocupada por el modelo activo.
-   - Botón **Liberar RAM** en un toque y protección automática ante presión de memoria del sistema operativo Android para evitar cierres inesperados (`OutOfMemoryError`).
+4. **Visión Multimodal / OCR & OpenCode Cloud AI:**
+   - Adjunta fotos mediante el Android Photo Picker (sin permisos invasivos) para análisis visual y OCR.
+   - Alterna entre motor local GGUF offline y modelos en la nube de OpenCode (tiers Gratis, Go y Premium).
 
 ---
 
-## 📱 Teléfonos Compatibles y Especificaciones Requeridas
+## 📱 Requisitos de Hardware
 
-Debido a que los modelos de inteligencia artificial se cargan directamente en la **memoria RAM** del teléfono y realizan cálculos intensivos en la **CPU/GPU**, el rendimiento depende del hardware del dispositivo.
-
-### 1. Requisitos Técnicos Generales
-
-| Componente | Requisito Mínimo | Requisito Recomendado | Nivel Óptimo (Avanzado) |
+| Modo de Uso | RAM Mínima | Procesador Sugerido | Espacio Libre |
 | :--- | :--- | :--- | :--- |
-| **Sistema Operativo** | Android 7.0 (API 24) | Android 12+ (API 31+) | Android 14 / 15 / 16 |
-| **Arquitectura CPU** | **ARM64 (`arm64-v8a` - 64 bits)** | ARM64 Octa-Core (Cortex-A78 / X2 o superior) | ARM64 con núcleos Cortex-X3 / X4 / Oryon |
-| **Memoria RAM Total** | **4 GB RAM** | **6 GB – 8 GB RAM** | **12 GB – 16 GB+ RAM (LPDDR5 / LPDDR5X)** |
-| **Almacenamiento Libre** | 2 GB libres | 5 GB – 10 GB libres (UFS 2.2 / 3.1) | 15 GB+ libres (UFS 4.0) |
+| **OpenCode Cloud AI** | 3 GB RAM | Cualquier CPU | 250 MB |
+| **GGUF Local (0.5B – 1.5B Q4_K_M)** | 4 GB RAM | Snapdragon 680 / Helio G85+ | 2 GB |
+| **GGUF Local (2B – 3.8B Q4_K_M)** | 6 GB – 8 GB RAM | Snapdragon 7+ Gen 2 / Dimensity 8000+ | 5 GB |
+| **GGUF Local (7B – 8B Q4_K_M)** | 12 GB – 16 GB RAM | Snapdragon 8 Gen 2 / 3 / Elite | 10 GB |
 
-> **Nota:** Dispositivos antiguos de 32 bits (`armeabi-v7a`) no son compatibles con la carga nativa de tensores de gran tamaño.
-
----
-
-### 2. ¿Qué teléfonos pueden ejecutar la app y qué modelos usar según tu gama?
-
-#### 🟢 Gama de Entrada / Económica (4 GB de RAM)
-- **Ejemplos de teléfonos:** Samsung Galaxy A14 / A15 / A24 (4GB), Xiaomi Redmi Note 11 / 12 / 13 (4GB), Motorola Moto G52 / G53 / G54 (4GB), Realme C55.
-- **Procesadores típicos:** Snapdragon 680 / 685, MediaTek Helio G85 / G99, Dimensity 6020 / 6100+.
-- **Modelos recomendados (0.5B a 1.5B parámetros):**
-  - `Qwen 2.5 (0.5B Instruct) - Q4_K_M` (~400 MB en disco / ~650 MB en RAM)
-  - `TinyLlama 1.1B Chat - Q4_K_M` (~670 MB en disco / ~950 MB en RAM)
-  - `Llama 3.2 (1B Instruct) - Q4_K_M` (~800 MB en disco / ~1.1 GB en RAM)
-- **Consejo de prueba Beta:** Cierra otras aplicaciones en segundo plano antes de cargar el modelo en RAM.
-
-#### 🔵 Gama Media / Media-Alta (6 GB a 8 GB de RAM)
-- **Ejemplos de teléfonos:** Samsung Galaxy A34 / A54 / A55, Google Pixel 6a / 7 / 7a / 8a, POCO X6 Pro / F5, Xiaomi 12T / 13T, Motorola Edge 40 / 50 Fusion, Nothing Phone (1) / (2a).
-- **Procesadores típicos:** Snapdragon 778G, Snapdragon 7+ Gen 2, Snapdragon 7 Gen 3, MediaTek Dimensity 8100 / 8200 / 8300-Ultra, Google Tensor G2 / G3, Exynos 1380 / 1480.
-- **Modelos recomendados (1.5B a 3.8B parámetros):**
-  - `Qwen 2.5 Coder (1.5B / 3B) - Q4_K_M` (Excelente para generar **HTML5** y **Python `.py`**)
-  - `Gemma 2 (2B Instruct) - Q4_K_M` (~1.6 GB en disco / ~2.2 GB en RAM)
-  - `Llama 3.2 (3B Instruct) - Q4_K_M` (~2.0 GB en disco / ~2.6 GB en RAM)
-  - `Phi-3.5 Mini (3.8B) - Q4_K_M` (~2.3 GB en disco / ~3.0 GB en RAM)
-
-#### 🟣 Gama Alta / Flagship (12 GB a 16 GB+ de RAM)
-- **Ejemplos de teléfonos:** Samsung Galaxy S23 / S24 / S25 (Plus & Ultra), Google Pixel 8 Pro / 9 Pro, Xiaomi 13 / 14 Ultra, OnePlus 11 / 12 / 13, ASUS ROG Phone / RedMagic.
-- **Procesadores típicos:** Snapdragon 8 Gen 2, Snapdragon 8 Gen 3, Snapdragon 8 Elite, Dimensity 9200 / 9300 / 9400.
-- **Modelos recomendados (3B en alta precisión `Q8_0` hasta 7B–8B en `Q4_K_M`):**
-  - `Qwen 2.5 Coder (7B Instruct) - Q4_K_M`
-  - `Llama 3.1 (8B Instruct) - Q4_K_M`
-  - `Mistral 7B Instruct - Q4_K_M`
-  - Cualquier modelo de 1.5B a 3B con cuantización `Q8_0` a máxima velocidad.
+> **Arquitectura requerida para motor local GGUF:** Android 7.0+ (API 24+) de 64 bits (`arm64-v8a` o `x86_64`).
 
 ---
 
+## 🔐 Releases Firmados en GitHub Actions
 
----
+Consulta la guía completa en [`release/README_RELEASE.md`](release/README_RELEASE.md) para configurar los 3 GitHub Secrets (`RELEASE_KEYSTORE_BASE64`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_PASSWORD`), publicar tags `v*` y verificar la huella SHA-256 del APK:
 
-## 🧪 Guía Rápida para Testers de la Beta
-
-1. **Instala el APK `Release`** de **Otter Local LLM** (`com.diero777.otterlocalllm`).
-2. Ve a la pestaña **Model Store** y revisa la barra superior de **RAM disponible** en tu teléfono.
-3. Descarga un modelo acorde a la RAM de tu dispositivo (para una primera prueba rápida recomendamos un modelo de **0.5B a 1.5B en `Q4_K_M`**) o usa el botón **Escanear dispositivo** si ya tienes archivos `.gguf` en tu carpeta `Descargas`.
-4. Pulsa **Cargar en RAM** y abre la pestaña **Chat IA**.
-5. Prueba pedirle:
-   - Una pregunta en texto general.
-   - *"Crea una calculadora en HTML5"* o *"Escribe un script en Python (.py) para calcular números primos"* y pulsa el botón **`▶ Play`** que aparecerá en la respuesta de la IA.
-6. Comparte tus comentarios en la sección **Issues** del repositorio indicando el **modelo de tu teléfono**, **cantidad de RAM** y **modelo `.gguf` probado**.
+```text
+E9:7F:2A:39:16:1E:05:C7:BB:0B:1F:65:D6:6A:A9:5D:09:3C:AD:9C:29:92:C2:AE:68:9F:31:CE:AC:61:7E:82
+```
 
 ---
 
 ## 📄 Identificación del Proyecto
 
-- **Nombre de la aplicación:** `Otter Local LLM`
-- **Application ID (Package Name):** `com.diero777.otterlocalllm`
-- **Versión actual:** `1.0.0-beta.1` (Release de pruebas)
-- **Autor / Desarrollador:** `diero777`
+- **Aplicación:** `Otter Local LLM`
+- **Application ID:** `com.diero777.otterlocalllm`
+- **Versión:** `1.0.2-beta` (`versionCode = 4`)
+- **Autor:** `diero777`

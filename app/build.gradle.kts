@@ -16,8 +16,8 @@ android {
     applicationId = "com.diero777.otterlocalllm"
     minSdk = 24
     targetSdk = 36
-    versionCode = 3
-    versionName = "1.0.1-beta"
+    versionCode = 4
+    versionName = "1.0.2-beta"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -110,6 +110,7 @@ dependencies {
   // implementation(libs.androidx.navigation.compose)
   implementation(libs.androidx.room.ktx)
   implementation(libs.androidx.room.runtime)
+  implementation(libs.androidx.webkit)
   implementation(libs.coil.compose)
   // implementation(libs.converter.moshi)
   // implementation(libs.firebase.ai)

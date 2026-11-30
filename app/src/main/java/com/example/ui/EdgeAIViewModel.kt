@@ -196,6 +196,10 @@ class EdgeAIViewModel(
     val statusBanner: StateFlow<EngineStatusBanner?> = _statusBanner.asStateFlow()
 
     private var telemetryJob: Job? = null
+    private var backgroundUnloadJob: Job? = null
+
+    @Volatile
+    private var autoUnloadedModelSpec: EdgeModelSpec? = null
 
     private val prefs by lazy {
         getApplication<Application>().getSharedPreferences("otter_ai_settings", Context.MODE_PRIVATE)
@@ -429,13 +433,7 @@ class EdgeAIViewModel(
 
     private fun registerAndLoadLocalFile(file: File, originLabel: String) {
         val sizeMb = (file.length() / (1024L * 1024L)).toInt().coerceAtLeast(1)
-        val lower = file.name.lowercase()
-        val format = when {
-            "gemma" in lower -> PromptTemplateFormat.GEMMA
-            "phi" in lower -> PromptTemplateFormat.PHI3
-            "qwen" in lower || "smollm" in lower || "deepseek" in lower -> PromptTemplateFormat.CHATML
-            else -> PromptTemplateFormat.LLAMA3
-        }
+        val format = EdgeModelCatalog.inferPromptFormat(file.name, fallback = PromptTemplateFormat.LLAMA3)
         val capability = ModelCapabilityType.inferFromNameAndTags(file.name)
         val spec = EdgeModelSpec(
             id = "local_${file.name.replace("[^a-zA-Z0-9_]".toRegex(), "_")}",
@@ -671,18 +669,20 @@ class EdgeAIViewModel(
         }
     }
 
-    fun updateInferenceConfig(
-        temperature: Float = _inferenceConfig.value.temperature,
-        maxTokens: Int = _inferenceConfig.value.maxTokens,
-        topK: Int = _inferenceConfig.value.topK,
-        contextBufferSize: Int = _inferenceConfig.value.contextBufferSize
-    ) {
-        _inferenceConfig.value = InferenceConfig(
-            maxTokens = maxTokens.coerceIn(128, 2048),
-            temperature = temperature.coerceIn(0.0f, 1.5f),
-            topK = topK.coerceIn(1, 100),
-            contextBufferSize = contextBufferSize.coerceIn(2, 12)
+    fun updateInferenceConfig(updated: InferenceConfig) {
+        val sanitized = InferenceConfig(
+            maxTokens = updated.maxTokens.coerceIn(128, 2048),
+            temperature = updated.temperature.coerceIn(0.0f, 1.5f),
+            topK = updated.topK.coerceIn(1, 100),
+            topP = updated.topP.coerceIn(0.1f, 1.0f),
+            minP = updated.minP.coerceIn(0.0f, 0.5f),
+            repeatPenalty = updated.repeatPenalty.coerceIn(1.0f, 1.5f),
+            repeatLastN = updated.repeatLastN.coerceIn(32, 512),
+            presencePenalty = updated.presencePenalty.coerceIn(0.0f, 1.5f),
+            contextBufferSize = updated.contextBufferSize.coerceIn(2, 12)
         )
+        _inferenceConfig.value = sanitized
+        aiEngine.updateActiveConfig(sanitized)
     }
 
     fun startModelDownload(spec: EdgeModelSpec) {
@@ -768,8 +768,12 @@ class EdgeAIViewModel(
         startModelDownload(customSpec)
     }
 
-    fun loadModelIntoRam(spec: EdgeModelSpec) {
+    fun loadModelIntoRam(
+        spec: EdgeModelSpec,
+        restoreCachedSession: Boolean = false
+    ) {
         viewModelScope.launch(Dispatchers.IO) {
+            backgroundUnloadJob?.cancel()
             val file = downloader.getModelFile(spec.fileName, spec.customLocalPath)
             if (!file.exists() || file.length() == 0L) {
                 _statusBanner.value = EngineStatusBanner(
@@ -779,22 +783,35 @@ class EdgeAIViewModel(
                 return@launch
             }
 
+            // Aplicar perfil de muestreo optimizado por tamaño de modelo (<= 2B: repeatPenalty=1.2, temp=0.6, topK=30)
+            val profiledConfig = InferenceConfig.profileForModel(spec, _inferenceConfig.value)
+            _inferenceConfig.value = profiledConfig
+            aiEngine.updateActiveConfig(profiledConfig)
+
+            val isSmallProfile = InferenceConfig.isSmallModelUnder2B(spec.name, spec.fileName, spec.estimatedSizeMb)
             _statusBanner.value = EngineStatusBanner(
-                "Cargando ${spec.name} (${spec.capability.badge}) en RAM con llama.cpp...",
+                if (restoreCachedSession) "Recargando ${spec.name} en RAM y restaurando sesión KV..."
+                else "Cargando ${spec.name} (${spec.capability.badge}) con mmap y contexto dinámico...",
                 isLoading = true
             )
 
-            val result = aiEngine.initEngineSafe(file, _inferenceConfig.value)
+            val result = aiEngine.initEngineSafe(
+                modelFile = file,
+                config = profiledConfig,
+                modelId = spec.id,
+                restoreCachedSession = restoreCachedSession
+            )
             result.fold(
                 onSuccess = { details ->
+                    autoUnloadedModelSpec = null
                     _loadedModelId.value = spec.id
                     _loadedGgufSummary.value = details
-                    // Si el modelo cargado NO soporta imágenes, desactivar automáticamente la creación de imágenes
                     if (!spec.capability.supportsImages && _imageGenerationEnabled.value) {
                         _imageGenerationEnabled.value = false
                     }
+                    val profileNote = if (isSmallProfile) " • Perfil ≤2B anti-bucle activo" else ""
                     _statusBanner.value = EngineStatusBanner(
-                        "Modelo activo: ${spec.name} • ${spec.capability.badge}"
+                        "Modelo activo: ${spec.name} (ctx=${aiEngine.currentDynamicContextLength})$profileNote"
                     )
                 },
                 onFailure = { error ->
@@ -811,9 +828,22 @@ class EdgeAIViewModel(
         }
     }
 
-    fun unloadModelFromRam(reason: String = "Memoria nativa liberada manualmente.") {
+    fun unloadModelFromRam(
+        reason: String = "Memoria nativa liberada manualmente.",
+        rememberForReload: Boolean = false
+    ) {
         viewModelScope.launch(Dispatchers.IO) {
-            aiEngine.unloadModelSafe()
+            val activeId = _loadedModelId.value
+            val activeSpec = _catalogModels.value.find { it.id == activeId }
+            if (rememberForReload && activeSpec != null) {
+                autoUnloadedModelSpec = activeSpec
+            } else if (!rememberForReload) {
+                autoUnloadedModelSpec = null
+            }
+
+            // Guardar estado de caché KV en cacheDir antes de descargar si fue descarga automática
+            val sessionModelId = if (rememberForReload) activeId else null
+            aiEngine.unloadModelSafe(saveSessionForModelId = sessionModelId)
             _loadedModelId.value = null
             _loadedGgufSummary.value = null
             _imageGenerationEnabled.value = false
@@ -823,12 +853,46 @@ class EdgeAIViewModel(
     }
 
     fun onSystemTrimMemory(level: Int) {
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             if (aiEngine.isLoaded && !aiEngine.isGenerating) {
+                val severity = if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) "crítica" else "baja"
                 unloadModelFromRam(
-                    "Protector OOM activado: Android reportó RAM crítica. Se liberó el modelo de la RAM automáticamente."
+                    reason = "Protector OOM: Android reportó RAM $severity. Sesión KV guardada y modelo liberado (se recargará al volver).",
+                    rememberForReload = true
                 )
             }
+        }
+    }
+
+    /**
+     * Al pasar la app a segundo plano, programa una descarga proactiva tras 2 minutos de inactividad
+     * guardando primero la sesión KV en cacheDir para restaurarla al volver.
+     */
+    fun onAppBackgrounded() {
+        backgroundUnloadJob?.cancel()
+        if (!aiEngine.isLoaded || _executionEngineMode.value != ExecutionEngineMode.LOCAL_GGUF) return
+
+        backgroundUnloadJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(120_000L)
+            if (aiEngine.isLoaded && !aiEngine.isGenerating) {
+                unloadModelFromRam(
+                    reason = "Modelo descargado tras 2 min en segundo plano (sesión KV guardada en caché). Se recargará al volver.",
+                    rememberForReload = true
+                )
+            }
+        }
+    }
+
+    /**
+     * Al regresar al primer plano, cancela el temporizador y recarga bajo demanda el modelo
+     * si había sido descargado automáticamente por segundo plano o presión de RAM.
+     */
+    fun onAppForegrounded() {
+        backgroundUnloadJob?.cancel()
+        backgroundUnloadJob = null
+        val specToReload = autoUnloadedModelSpec
+        if (specToReload != null && !aiEngine.isLoaded && _executionEngineMode.value == ExecutionEngineMode.LOCAL_GGUF) {
+            loadModelIntoRam(specToReload, restoreCachedSession = true)
         }
     }
 
@@ -1266,23 +1330,33 @@ class EdgeAIViewModel(
             // RUTEO 2: EJECUCIÓN LOCAL EN RAM MEDIANTE LLAMA.CPP JNI
             // =========================================================================
             if (!aiEngine.isLoaded) {
-                val downloadedSpec = _catalogModels.value.firstOrNull {
-                    downloader.isModelDownloaded(it.fileName, it.customLocalPath)
-                }
+                val specToLoad = autoUnloadedModelSpec
+                    ?: _catalogModels.value.firstOrNull {
+                        downloader.isModelDownloaded(it.fileName, it.customLocalPath)
+                    }
 
-                if (downloadedSpec != null) {
+                if (specToLoad != null) {
+                    val shouldRestoreSession = (autoUnloadedModelSpec?.id == specToLoad.id)
+                    val profiledConfig = InferenceConfig.profileForModel(specToLoad, _inferenceConfig.value)
+                    _inferenceConfig.value = profiledConfig
+                    aiEngine.updateActiveConfig(profiledConfig)
+
                     _statusBanner.value = EngineStatusBanner(
-                        "Inicializando ${downloadedSpec.name} (${downloadedSpec.capability.badge}) en RAM...",
+                        if (shouldRestoreSession) "Recargando ${specToLoad.name} bajo demanda y restaurando sesión KV..."
+                        else "Inicializando ${specToLoad.name} (${specToLoad.capability.badge}) con mmap...",
                         isLoading = true
                     )
                     val initRes = aiEngine.initEngineSafe(
-                        downloader.getModelFile(downloadedSpec.fileName, downloadedSpec.customLocalPath),
-                        _inferenceConfig.value
+                        modelFile = downloader.getModelFile(specToLoad.fileName, specToLoad.customLocalPath),
+                        config = profiledConfig,
+                        modelId = specToLoad.id,
+                        restoreCachedSession = shouldRestoreSession
                     )
                     initRes.onSuccess { details ->
-                        _loadedModelId.value = downloadedSpec.id
+                        autoUnloadedModelSpec = null
+                        _loadedModelId.value = specToLoad.id
                         _loadedGgufSummary.value = details
-                        _statusBanner.value = EngineStatusBanner("Modelo en RAM: ${downloadedSpec.name} (${downloadedSpec.capability.badge})")
+                        _statusBanner.value = EngineStatusBanner("Modelo activo: ${specToLoad.name} (ctx=${aiEngine.currentDynamicContextLength})")
                         refreshModelStoreState()
                     }.onFailure { err ->
                         _statusBanner.value = EngineStatusBanner(
@@ -1296,6 +1370,14 @@ class EdgeAIViewModel(
             val activeModelSpec = _catalogModels.value.find { it.id == _loadedModelId.value }
                 ?: _catalogModels.value.first()
 
+            // Verificar que el template de chat corresponda con la familia real detectada en la cabecera GGUF
+            val headerArch = aiEngine.activeGgufHeader?.architecture.orEmpty()
+            val effectivePromptFormat = EdgeModelCatalog.inferPromptFormat(
+                nameOrArch = "$headerArch ${activeModelSpec.name} ${activeModelSpec.fileName}",
+                fallback = activeModelSpec.promptFormat
+            )
+            val stopSequences = EdgeModelCatalog.stopSequencesFor(effectivePromptFormat)
+
             val effectiveLocalQuery = buildString {
                 if (attachedImg != null) {
                     append("[Nota: El usuario adjuntó una foto '${attachedImg.fileName}'].\n")
@@ -1305,12 +1387,15 @@ class EdgeAIViewModel(
             }
 
             val fullContextualPrompt = EdgeModelCatalog.buildContextualPrompt(
-                format = activeModelSpec.promptFormat,
+                format = effectivePromptFormat,
                 systemPrompt = _customSystemPrompt.value,
                 contextHistory = recentContext,
                 currentUserMessage = effectiveLocalQuery,
-                maxContextMessages = bufferLimit
+                maxContextMessages = bufferLimit,
+                maxContextTokens = aiEngine.currentDynamicContextLength
             )
+
+            aiEngine.updateActiveConfig(_inferenceConfig.value)
 
             val startTimeMs = System.currentTimeMillis()
             var firstTokenTimeMs: Long? = null
@@ -1361,7 +1446,38 @@ class EdgeAIViewModel(
                 finalizeAndSaveResponse(wasStoppedByUser = true)
             }
 
-            aiEngine.generateResponseStreaming(fullContextualPrompt) { partialToken, isDone ->
+            aiEngine.generateResponseStreaming(
+                prompt = fullContextualPrompt,
+                stopSequences = stopSequences,
+                onStreamReset = {
+                    if (!savedAtomic.get()) {
+                        accumulatedText = ""
+                        tokenChunks = 0
+                        firstTokenTimeMs = null
+                        _streamingState.value = StreamingUiState(
+                            isGenerating = true,
+                            streamingText = "",
+                            ttftMs = null,
+                            liveTokensPerSec = 0f,
+                            tokenCount = 0
+                        )
+                    }
+                },
+                onStreamReplace = { cleanText ->
+                    if (!savedAtomic.get()) {
+                        accumulatedText = cleanText
+                        _streamingState.value = _streamingState.value.copy(
+                            streamingText = cleanText
+                        )
+                    }
+                },
+                onLoopNotice = { notice ->
+                    _statusBanner.value = EngineStatusBanner(
+                        message = notice,
+                        isLoading = notice.contains("regenerando", ignoreCase = true)
+                    )
+                }
+            ) { partialToken, isDone ->
                 if (savedAtomic.get()) return@generateResponseStreaming
 
                 val now = System.currentTimeMillis()
@@ -1397,6 +1513,7 @@ class EdgeAIViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        backgroundUnloadJob?.cancel()
         telemetryJob?.cancel()
         aiEngine.close()
     }

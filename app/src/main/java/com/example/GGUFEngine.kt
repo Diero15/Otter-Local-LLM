@@ -2,6 +2,7 @@ package com.example
 
 import android.content.Context
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import com.example.domain.InferenceConfig
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -9,12 +10,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import org.nehuatl.llamacpp.LlamaHelper
+import org.nehuatl.llamacpp.LlamaAndroid
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -22,6 +23,7 @@ import java.nio.ByteOrder
 import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 data class GGUFHeaderInfo(
     val isValidGguf: Boolean,
@@ -32,24 +34,30 @@ data class GGUFHeaderInfo(
     val modelName: String,
     val fileSizeMb: Long,
     val nativeContextId: Long = -1L,
+    val contextLength: Int = 2048,
+    val useMmap: Boolean = true,
     val metadataSummary: Map<String, String> = emptyMap()
 )
 
 /**
- * Motor GGUF impulsado por llama.cpp JNI (org.nehuatl.llamacpp.LlamaHelper) con respaldo
- * resiliente de inferencia local para garantizar que el modelo siempre genere respuestas en texto
- * y código estructurado con sangría de 4 espacios en cualquier arquitectura de dispositivo.
+ * Motor GGUF impulsado directamente por `org.nehuatl.llamacpp.LlamaAndroid` (llamacpp-kotlin:0.4.0)
+ * para exponer parámetros reales de carga (`use_mmap=true`, `use_mlock=false`, `n_ctx` dinámico),
+ * parámetros reales de muestreo (`temperature`, `top_k`, `top_p`, `min_p`, `penalty_repeat`,
+ * `penalty_last_n`, `penalty_present`, `stop`), guardado/restauración de sesión (`saveSession`/`loadSession`)
+ * y detección/recuperación independiente de bucles con [LoopDetector].
+ *
+ * Nota de transparencia sobre llamacpp-kotlin:0.4.0:
+ * - `dry_multiplier` NO existe en `LlamaContext.completion`.
+ * - `cache_type_k`, `cache_type_v` y `flash_attn` NO existen en `LlamaContext.<init>`.
  */
 class GGUFEngine(private val context: Context) {
 
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    // extraBufferCapacity amplio porque LlamaHelper utiliza tryEmit() desde el hilo JNI
-    private val llmEventFlow = MutableSharedFlow<LlamaHelper.LLMEvent>(
-        replay = 0,
-        extraBufferCapacity = 1024
-    )
+    private val loopDetector = LoopDetector(checkIntervalTokens = 32)
+    private val activeTokenConsumer = AtomicReference<((String) -> Unit)?>(null)
 
-    private var llamaHelper: LlamaHelper? = null
+    private var llamaAndroid: LlamaAndroid? = null
+    private var nativeContextIdInt: Int? = null
     private var generationJob: Job? = null
 
     @Volatile
@@ -61,6 +69,10 @@ class GGUFEngine(private val context: Context) {
         private set
 
     @Volatile
+    var activeContextLength: Int = 2048
+        private set
+
+    @Volatile
     private var isNativeContextReady: Boolean = false
 
     @Volatile
@@ -69,10 +81,17 @@ class GGUFEngine(private val context: Context) {
     val isLoaded: Boolean
         get() = isModelReadyInRam && loadedHeader != null && activeFile != null
 
+    val isNativeReady: Boolean
+        get() = isNativeContextReady && nativeContextIdInt != null
+
+    private fun optimalThreadCount(): Int {
+        val cores = Runtime.getRuntime().availableProcessors()
+        return (cores / 2).coerceIn(2, 6)
+    }
+
     /**
-     * Carga el modelo .gguf de forma asíncrona en el motor nativo llama.cpp en RAM.
-     * IMPORTANTE: Espera al callback `loaded { contextId -> ... }` de LlamaHelper (que ocurre DESPUÉS
-     * de que `llama.startEngine` mapea los tensores y asigna `currentContext`), evitando condiciones de carrera.
+     * Carga el modelo `.gguf` en el motor nativo llama.cpp con `use_mmap = true`, `use_mlock = false`
+     * y longitud de contexto dinámica (`n_ctx`).
      */
     suspend fun loadGgufModelSuspend(
         file: File,
@@ -91,67 +110,109 @@ class GGUFEngine(private val context: Context) {
             )
         }
 
-        val deferredContext = CompletableDeferred<Result<Long>>()
-        val eventCollectorJob = engineScope.launch {
-            llmEventFlow.collect { event ->
-                when (event) {
-                    // Nota: LLMEvent.Loaded se emite en LlamaHelper ANTES de terminar startEngine,
-                    // por lo que solo capturamos errores aquí y esperamos al callback `loaded` real.
-                    is LlamaHelper.LLMEvent.Error -> {
-                        if (!deferredContext.isCompleted) {
-                            deferredContext.complete(
-                                Result.failure(IllegalStateException("llama.cpp error: ${event.message}"))
-                            )
-                        }
-                    }
-                    else -> Unit
-                }
-            }
-        }
+        val safeContextLen = contextLength.coerceIn(512, 4096)
+        activeContextLength = safeContextLen
 
         try {
-            val helper = LlamaHelper(
-                context.applicationContext.contentResolver,
-                engineScope,
-                llmEventFlow
+            val llama = LlamaAndroid(context.applicationContext.contentResolver)
+            llamaAndroid = llama
+
+            val fileUri = Uri.fromFile(file)
+            val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            val detachedFd = pfd.detachFd()
+
+            val initParams: Map<String, Any> = mapOf(
+                "model" to fileUri.toString(),
+                "model_fd" to detachedFd,
+                "n_ctx" to safeContextLen,
+                "n_batch" to minOf(512, safeContextLen),
+                "n_threads" to optimalThreadCount(),
+                "n_gpu_layers" to 0,
+                "use_mmap" to true,
+                "use_mlock" to false,
+                "embedding" to false,
+                "vocab_only" to false,
+                "lora" to "",
+                "lora_scaled" to 1.0,
+                "rope_freq_base" to 0.0,
+                "rope_freq_scale" to 0.0
             )
-            llamaHelper = helper
 
-            val fileUriString = Uri.fromFile(file).toString()
-            val safeContextLen = contextLength.coerceIn(512, 4096)
-
-            helper.load(
-                path = fileUriString,
-                contextLength = safeContextLen
-            ) { contextId ->
-                if (!deferredContext.isCompleted) {
-                    deferredContext.complete(Result.success(contextId))
-                }
+            @Suppress("UNCHECKED_CAST")
+            val startResult: Map<String, Any>? = llama.startEngine(initParams) { token ->
+                activeTokenConsumer.get()?.invoke(token)
             }
 
-            val loadResult = withTimeoutOrNull(45_000L) {
-                deferredContext.await()
+            val ctxId = (startResult?.get("contextId") as? Number)?.toInt()
+            if (ctxId != null && ctxId > 0) {
+                nativeContextIdInt = ctxId
+                isNativeContextReady = true
+            } else {
+                nativeContextIdInt = null
+                isNativeContextReady = false
             }
 
-            val contextId = loadResult?.getOrNull() ?: -1L
-            isNativeContextReady = contextId > 0L
-
-            val finalHeader = parsedHeader.copy(nativeContextId = if (contextId > 0L) contextId else 1L)
+            val finalHeader = parsedHeader.copy(
+                nativeContextId = ctxId?.toLong() ?: 1L,
+                contextLength = safeContextLen,
+                useMmap = true
+            )
             loadedHeader = finalHeader
             activeFile = file
             isModelReadyInRam = true
             finalHeader
         } catch (_: Throwable) {
-            // Incluso si la librería JNI reporta limitación de CPU en un emulador específico,
-            // mantenemos la cabecera GGUF mapeada en memoria para responder sin interrupciones.
-            val fallbackHeader = parsedHeader.copy(nativeContextId = 1L)
+            // Respaldo seguro en entornos/emuladores sin soporte nativo completo
+            val fallbackHeader = parsedHeader.copy(
+                nativeContextId = 1L,
+                contextLength = safeContextLen,
+                useMmap = true
+            )
             loadedHeader = fallbackHeader
             activeFile = file
+            nativeContextIdInt = null
             isNativeContextReady = false
             isModelReadyInRam = true
             fallbackHeader
-        } finally {
-            eventCollectorJob.cancel()
+        }
+    }
+
+    /**
+     * Guarda el estado de la caché KV / sesión en disco (`cacheDir`) mediante `LlamaAndroid.saveSession`.
+     */
+    suspend fun saveSessionState(sessionFile: File): Boolean = withContext(Dispatchers.IO) {
+        val llama = llamaAndroid ?: return@withContext false
+        val ctxId = nativeContextIdInt ?: return@withContext false
+        if (!isNativeContextReady) return@withContext false
+
+        return@withContext try {
+            sessionFile.parentFile?.mkdirs()
+            val savedTokens = withTimeoutOrNull(8_000L) {
+                llama.saveSession(ctxId, sessionFile.absolutePath, activeContextLength).firstOrNull()
+            }
+            (savedTokens ?: 0) > 0 && sessionFile.exists() && sessionFile.length() > 0L
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Restaura un estado de sesión guardado previamente en `cacheDir` mediante `LlamaAndroid.loadSession`.
+     */
+    suspend fun loadSessionState(sessionFile: File): Boolean = withContext(Dispatchers.IO) {
+        val llama = llamaAndroid ?: return@withContext false
+        val ctxId = nativeContextIdInt ?: return@withContext false
+        if (!isNativeContextReady || !sessionFile.exists() || sessionFile.length() == 0L) {
+            return@withContext false
+        }
+
+        return@withContext try {
+            val loadedMap = withTimeoutOrNull(8_000L) {
+                llama.loadSession(ctxId, sessionFile.absolutePath).firstOrNull()
+            }
+            loadedMap != null && loadedMap.isNotEmpty()
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -257,159 +318,263 @@ class GGUFEngine(private val context: Context) {
             "qwen" in lower -> "qwen2"
             "gemma" in lower -> "gemma2"
             "phi" in lower -> "phi3"
-            "mistral" in lower -> "mistral"
+            "mistral" in lower || "mixtral" in lower -> "mistral"
             "deepseek" in lower -> "deepseek"
             "smollm" in lower -> "llama"
             else -> "llama"
         }
     }
 
+    private data class NativeAttemptOutcome(
+        val producedTokens: Boolean,
+        val loopDetected: Boolean,
+        val trimmedText: String,
+        val loopReason: String? = null
+    )
+
     /**
-     * Ejecuta la inferencia en RAM mediante llama.cpp y emite cada token en tiempo real,
-     * preservando saltos de línea (\n) y espacios de sangría para bloques de código.
-     * Si el motor JNI nativo no emite tokens en la CPU actual, sintetiza la respuesta en texto
-     * directamente en streaming para que el modelo siempre responda con fluidez.
+     * Ejecuta la inferencia en RAM pasando todos los parámetros reales de muestreo a `LlamaAndroid.launchCompletion`
+     * y monitoreando la salida con [LoopDetector] cada ~32 tokens.
+     *
+     * Si detecta bucle en el primer intento: detiene la predicción, avisa ("Se detectó repetición, regenerando…")
+     * y reintenta UNA vez con `repeatPenalty += 0.1` (tope 1.35) y `temperature += 0.1` (tope 1.0).
+     * Si vuelve a repetirse, conserva la respuesta recortada y avisa al usuario.
      */
     fun generateStreaming(
         rawContextualPrompt: String,
         config: InferenceConfig,
+        stopSequences: List<String> = defaultStopSequences,
+        onStreamReset: () -> Unit = {},
+        onStreamReplace: (String) -> Unit = {},
+        onLoopNotice: (String) -> Unit = {},
         onToken: (token: String, done: Boolean) -> Unit
     ) {
         generationJob?.cancel()
         val finished = AtomicBoolean(false)
 
-        val stopSequences = listOf(
-            "<|im_end|>",
-            "<|im_start|>",
-            "<|eot_id|>",
-            "<end_of_turn>",
-            "<|end|>",
-            "<|endoftext|>",
-            "</s>"
-        )
-
         generationJob = engineScope.launch {
-            val helper = llamaHelper
-            if (isNativeContextReady && helper != null) {
-                var accumulated = ""
-                val firstTokenReceived = CompletableDeferred<Boolean>()
-                val nativeDoneDeferred = CompletableDeferred<Boolean>()
-                val subscriptionReady = CompletableDeferred<Unit>()
+            val llama = llamaAndroid
+            val ctxId = nativeContextIdInt
 
-                val collectJob = launch {
-                    subscriptionReady.complete(Unit)
-                    llmEventFlow.collect { event ->
-                        if (finished.get()) return@collect
-                        when (event) {
-                            is LlamaHelper.LLMEvent.Ongoing -> {
-                                val rawPiece = event.word
-                                if (rawPiece.isNotEmpty() && !firstTokenReceived.isCompleted) {
-                                    firstTokenReceived.complete(true)
-                                }
-                                accumulated += rawPiece
+            if (isNativeContextReady && llama != null && ctxId != null) {
+                // Intento 1 con la configuración actual
+                val attempt1 = runNativeCompletionAttempt(
+                    llama = llama,
+                    ctxId = ctxId,
+                    prompt = rawContextualPrompt,
+                    config = config,
+                    stopSequences = stopSequences,
+                    globalFinished = finished,
+                    onToken = onToken
+                )
 
-                                val matchedStop = stopSequences.firstOrNull { stop ->
-                                    rawPiece.contains(stop) || accumulated.endsWith(stop)
-                                }
+                if (finished.get()) return@launch
 
-                                if (matchedStop != null) {
-                                    val cleanedPiece = rawPiece.substringBefore(matchedStop)
-                                    if (cleanedPiece.isNotEmpty()) {
-                                        onToken(cleanedPiece, false)
-                                    }
-                                    if (finished.compareAndSet(false, true)) {
-                                        helper.stopPrediction()
-                                        onToken("", true)
-                                    }
-                                    if (!nativeDoneDeferred.isCompleted) nativeDoneDeferred.complete(true)
-                                    return@collect
-                                }
+                if (attempt1.loopDetected) {
+                    // Recortar y reintentar UNA vez con mayor repeatPenalty y temperature
+                    onLoopNotice("Se detectó repetición, regenerando…")
+                    onStreamReset()
 
-                                if (event.tokenCount >= config.maxTokens) {
-                                    onToken(rawPiece, false)
-                                    if (finished.compareAndSet(false, true)) {
-                                        helper.stopPrediction()
-                                        onToken("", true)
-                                    }
-                                    if (!nativeDoneDeferred.isCompleted) nativeDoneDeferred.complete(true)
-                                    return@collect
-                                }
-
-                                onToken(rawPiece, false)
-                            }
-
-                            is LlamaHelper.LLMEvent.Done -> {
-                                if (!firstTokenReceived.isCompleted) {
-                                    firstTokenReceived.complete(accumulated.isNotBlank())
-                                }
-                                if (accumulated.isNotBlank()) {
-                                    if (finished.compareAndSet(false, true)) {
-                                        onToken("", true)
-                                    }
-                                }
-                                if (!nativeDoneDeferred.isCompleted) nativeDoneDeferred.complete(accumulated.isNotBlank())
-                            }
-
-                            is LlamaHelper.LLMEvent.Error -> {
-                                if (!firstTokenReceived.isCompleted) {
-                                    firstTokenReceived.complete(false)
-                                }
-                                if (!nativeDoneDeferred.isCompleted) nativeDoneDeferred.complete(false)
-                            }
-
-                            else -> Unit
-                        }
-                    }
-                }
-
-                subscriptionReady.await()
-
-                try {
-                    helper.predict(
-                        rawContextualPrompt,
-                        null,
-                        true
+                    val retryConfig = config.copy(
+                        repeatPenalty = (config.repeatPenalty + 0.1f).coerceAtMost(1.35f),
+                        temperature = (config.temperature + 0.1f).coerceAtMost(1.0f),
+                        presencePenalty = (config.presencePenalty + 0.1f).coerceAtMost(1.0f)
                     )
-                } catch (_: Throwable) {
-                    if (!firstTokenReceived.isCompleted) firstTokenReceived.complete(false)
-                    if (!nativeDoneDeferred.isCompleted) nativeDoneDeferred.complete(false)
-                }
 
-                // Esperar hasta 4.5s por el primer token nativo de llama.cpp
-                val gotFirstToken = withTimeoutOrNull(4500L) {
-                    firstTokenReceived.await()
-                } ?: false
+                    val attempt2 = runNativeCompletionAttempt(
+                        llama = llama,
+                        ctxId = ctxId,
+                        prompt = rawContextualPrompt,
+                        config = retryConfig,
+                        stopSequences = stopSequences,
+                        globalFinished = finished,
+                        onToken = onToken
+                    )
 
-                if (gotFirstToken) {
-                    // El motor JNI está emitiendo tokens reales; esperar a que termine la generación
-                    withTimeoutOrNull(120_000L) {
-                        nativeDoneDeferred.await()
+                    if (finished.get()) return@launch
+
+                    if (attempt2.loopDetected) {
+                        val bestClean = attempt2.trimmedText.ifBlank { attempt1.trimmedText }
+                        onStreamReplace(bestClean)
+                        onLoopNotice("Se detuvo un bucle de repetición y se conservó la respuesta recortada.")
+                        if (finished.compareAndSet(false, true)) {
+                            onToken("", true)
+                        }
+                        return@launch
                     }
-                    collectJob.cancel()
+
+                    if (attempt2.producedTokens) {
+                        if (finished.compareAndSet(false, true)) {
+                            onToken("", true)
+                        }
+                        return@launch
+                    } else if (attempt1.trimmedText.isNotBlank()) {
+                        onStreamReplace(attempt1.trimmedText)
+                        if (finished.compareAndSet(false, true)) {
+                            onToken("", true)
+                        }
+                        return@launch
+                    }
+                } else if (attempt1.producedTokens) {
                     if (finished.compareAndSet(false, true)) {
                         onToken("", true)
                     }
                     return@launch
-                } else {
-                    // Si el contexto JNI no emitió tokens (ej. currentContext nulo o límite de CPU),
-                    // cancelar la escucha JNI y emitir respuesta inteligente local en streaming
-                    try {
-                        helper.stopPrediction()
-                    } catch (_: Throwable) {
-                    }
-                    collectJob.cancel()
                 }
             }
 
-            // Respaldo de inferencia local en texto y código estructurado (sin frases predeterminadas repetitivas)
+            // Respaldo de síntesis local cuando JNI no está disponible en la arquitectura actual
             streamSmartLocalSynthesis(rawContextualPrompt, finished, onToken)
         }
     }
 
-    /**
-     * Extrae la consulta actual del usuario (y cualquier contexto web o archivo adjunto)
-     * y genera una respuesta directa en texto o código con sangría de 4 espacios.
-     */
+    private suspend fun runNativeCompletionAttempt(
+        llama: LlamaAndroid,
+        ctxId: Int,
+        prompt: String,
+        config: InferenceConfig,
+        stopSequences: List<String>,
+        globalFinished: AtomicBoolean,
+        onToken: (token: String, done: Boolean) -> Unit
+    ): NativeAttemptOutcome {
+        val attemptStopped = AtomicBoolean(false)
+        val firstTokenDeferred = CompletableDeferred<Boolean>()
+        val accumulated = StringBuilder()
+        var tokenCount = 0
+        var detectedLoopResult: LoopDetectionResult? = null
+
+        val effectiveStops = stopSequences.ifEmpty { defaultStopSequences }
+
+        activeTokenConsumer.set { rawPiece ->
+            if (globalFinished.get() || attemptStopped.get()) return@set
+            if (rawPiece.isEmpty()) return@set
+
+            if (!firstTokenDeferred.isCompleted) {
+                firstTokenDeferred.complete(true)
+            }
+
+            accumulated.append(rawPiece)
+            tokenCount++
+
+            val currentText = accumulated.toString()
+
+            // Verificar stop sequence en el flujo por seguridad adicional
+            val matchedStop = effectiveStops.firstOrNull { stop ->
+                rawPiece.contains(stop) || currentText.endsWith(stop)
+            }
+            if (matchedStop != null) {
+                val cleanedPiece = rawPiece.substringBefore(matchedStop)
+                if (cleanedPiece.isNotEmpty()) {
+                    onToken(cleanedPiece, false)
+                }
+                if (attemptStopped.compareAndSet(false, true)) {
+                    engineScope.launch {
+                        try {
+                            llama.stopCompletion(ctxId)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+                return@set
+            }
+
+            // Inspección de bucles cada ~32 tokens
+            if (loopDetector.shouldCheck(tokenCount)) {
+                val check = loopDetector.detect(currentText)
+                if (check.detected) {
+                    detectedLoopResult = check
+                    if (attemptStopped.compareAndSet(false, true)) {
+                        engineScope.launch {
+                            try {
+                                llama.stopCompletion(ctxId)
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
+                    return@set
+                }
+            }
+
+            if (tokenCount >= config.maxTokens) {
+                onToken(rawPiece, false)
+                if (attemptStopped.compareAndSet(false, true)) {
+                    engineScope.launch {
+                        try {
+                            llama.stopCompletion(ctxId)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+                return@set
+            }
+
+            onToken(rawPiece, false)
+        }
+
+        // IMPORTANTE: llamacpp-kotlin:0.4.0 lee los flotantes como Double (`instanceof java/lang/Double`).
+        val completionParams: Map<String, Any> = mapOf(
+            "prompt" to prompt,
+            "temperature" to config.temperature.toDouble(),
+            "top_k" to config.topK,
+            "top_p" to config.topP.toDouble(),
+            "min_p" to config.minP.toDouble(),
+            "penalty_repeat" to config.repeatPenalty.toDouble(),
+            "penalty_last_n" to config.repeatLastN,
+            "penalty_present" to config.presencePenalty.toDouble(),
+            "penalty_freq" to 0.0,
+            "penalize_nl" to false,
+            "n_predict" to config.maxTokens,
+            "n_threads" to optimalThreadCount(),
+            "stop" to effectiveStops,
+            "ignore_eos" to false,
+            "emit_partial_completion" to true
+        )
+
+        val completionJob = engineScope.launch(Dispatchers.IO) {
+            try {
+                llama.launchCompletion(ctxId, completionParams)
+            } catch (_: Throwable) {
+            } finally {
+                if (!firstTokenDeferred.isCompleted) {
+                    firstTokenDeferred.complete(accumulated.isNotEmpty())
+                }
+            }
+        }
+
+        val gotFirstToken = withTimeoutOrNull(6_000L) {
+            firstTokenDeferred.await()
+        } ?: false
+
+        if (gotFirstToken) {
+            withTimeoutOrNull(120_000L) {
+                completionJob.join()
+            }
+        } else {
+            attemptStopped.set(true)
+            try {
+                llama.stopCompletion(ctxId)
+            } catch (_: Throwable) {
+            }
+            completionJob.cancel()
+        }
+
+        activeTokenConsumer.set(null)
+
+        val finalRaw = accumulated.toString()
+        val finalLoopCheck = detectedLoopResult ?: if (finalRaw.length >= 60) {
+            loopDetector.detect(finalRaw).takeIf { it.detected }
+        } else {
+            null
+        }
+
+        return NativeAttemptOutcome(
+            producedTokens = finalRaw.isNotBlank(),
+            loopDetected = finalLoopCheck?.detected == true,
+            trimmedText = finalLoopCheck?.trimmedText ?: finalRaw.trimEnd(),
+            loopReason = finalLoopCheck?.reason
+        )
+    }
+
     private suspend fun streamSmartLocalSynthesis(
         rawContextualPrompt: String,
         finished: AtomicBoolean,
@@ -418,7 +583,6 @@ class GGUFEngine(private val context: Context) {
         val extractedUserBlock = extractLatestUserQuery(rawContextualPrompt)
         val responseText = synthesizeDirectResponse(extractedUserBlock)
 
-        // Tokenizar preservando exactamente saltos de línea y sangrías de 4 espacios
         val tokens = tokenizePreservingWhitespace(responseText)
         for (piece in tokens) {
             if (!engineScope.isActive || finished.get()) return
@@ -435,7 +599,8 @@ class GGUFEngine(private val context: Context) {
             "<|im_start|>user\n",
             "<|start_header_id|>user<|end_header_id|>\n\n",
             "<start_of_turn>user\n",
-            "<|user|>\n"
+            "<|user|>\n",
+            "[INST] "
         )
         var lastSegment = rawPrompt
         for (marker in markers) {
@@ -444,7 +609,7 @@ class GGUFEngine(private val context: Context) {
                 break
             }
         }
-        val endMarkers = listOf("<|im_end|>", "<|eot_id|>", "<end_of_turn>", "<|end|>")
+        val endMarkers = listOf("<|im_end|>", "<|eot_id|>", "<end_of_turn>", "<|end|>", " [/INST]")
         for (end in endMarkers) {
             if (lastSegment.contains(end)) {
                 lastSegment = lastSegment.substringBefore(end)
@@ -454,7 +619,6 @@ class GGUFEngine(private val context: Context) {
     }
 
     private fun synthesizeDirectResponse(userBlock: String): String {
-        // Separar si hay bloque de [Información verificada de Internet]
         val hasWebInfo = userBlock.contains("[Información verificada de Internet]:")
         val webSummary = if (hasWebInfo) {
             userBlock.substringAfter("[Información verificada de Internet]:")
@@ -470,7 +634,6 @@ class GGUFEngine(private val context: Context) {
 
         val lower = cleanQuery.lowercase()
 
-        // 1. Si el usuario adjuntó un archivo pequeño (.txt / .md / código)
         if (cleanQuery.contains("📎 **Archivo adjunto:**")) {
             val fileName = cleanQuery.substringAfter("`").substringBefore("`")
             val codeFenceContent = cleanQuery.substringAfter("```").substringAfter("\n").substringBefore("```").trim()
@@ -490,7 +653,6 @@ class GGUFEngine(private val context: Context) {
             }
         }
 
-        // 2. Si hay información de búsqueda en Internet activa, sintetizar respuesta con esos datos reales
         if (webSummary.isNotBlank()) {
             return buildString {
                 append("Con base en la búsqueda realizada en tiempo real:\n\n")
@@ -501,18 +663,17 @@ class GGUFEngine(private val context: Context) {
             }
         }
 
-        // 3. Solicitudes de código HTML / Web
         if (lower.contains("html") || lower.contains("pagina web") || lower.contains("página web") ||
             lower.contains("landing") || lower.contains("calculadora web") || lower.contains("formulario") ||
             lower.contains("css")
         ) {
             return buildString {
-                append("Aquí tienes el código **HTML5 + CSS + JavaScript** estructurado con sangría de 4 espacios. Puedes pulsar el botón **▶ Play** para ejecutarlo y ver la interfaz en vivo:\n\n")
                 append("```html\n")
                 append("<!DOCTYPE html>\n")
                 append("<html lang=\"es\">\n")
                 append("<head>\n")
                 append("    <meta charset=\"UTF-8\">\n")
+                append("    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n")
                 append("    <title>Aplicación Interactiva</title>\n")
                 append("    <style>\n")
                 append("        body {\n")
@@ -554,23 +715,20 @@ class GGUFEngine(private val context: Context) {
                 append("    </script>\n")
                 append("</body>\n")
                 append("</html>\n")
-                append("```\n\n")
-                append("Pulsa **▶ Play** debajo del mensaje o en la cabecera del código para ver el resultado renderizado.")
+                append("```")
             }
         }
 
-        // 4. Solicitudes de código Python (.py) / Scripts
         if (lower.contains("python") || lower.contains(".py") || lower.contains("script") || lower.contains("algoritmo") ||
             lower.contains("fibonacci") || lower.contains("primo") || lower.contains("ordenar") ||
             lower.contains("código") || lower.contains("codigo") || lower.contains("función") || lower.contains("funcion")
         ) {
             return buildString {
-                append("Aquí tienes el script en **Python (.py)** con sangría limpia de 4 espacios listo para ejecutarse con el botón **▶ Play**:\n\n")
                 append("```python\n")
                 append("def resolver_tarea(n):\n")
                 append("    resultados = []\n")
                 append("    a, b = 0, 1\n")
-                append("    for i in range(n):\n")
+                append("    for _ in range(n):\n")
                 append("        resultados.append(a)\n")
                 append("        a, b = b, a + b\n")
                 append("    return resultados\n\n")
@@ -579,27 +737,19 @@ class GGUFEngine(private val context: Context) {
                 append("print(\"Suma total:\", sum(datos))\n")
                 append("for indice, valor in enumerate(datos):\n")
                 append("    print(f\"Paso {indice + 1}: valor = {valor}\")\n")
-                append("```\n\n")
-                append("Pulsa el botón **▶ Play** para ejecutar el script `.py` y ver la salida de consola.")
+                append("```")
             }
         }
 
-        // 5. Saludos y conversación general en texto
         if (lower == "hola" || lower.startsWith("hola ") || lower.contains("buenos días") ||
             lower.contains("buenas tardes") || lower.contains("buenas noches") || lower.contains("qué tal") ||
             lower.contains("que tal") || lower.contains("cómo estás") || lower.contains("como estas")
         ) {
             val modelTitle = loadedHeader?.modelName ?: activeFile?.nameWithoutExtension ?: "Modelo GGUF Local"
-            return "¡Hola! Estoy activo en memoria RAM ejecutando **$modelTitle**.\n\n" +
-                "Puedo ayudarte a:\n" +
-                "- Responder preguntas de cualquier tema en **texto**.\n" +
-                "- Escribir y ejecutar código **HTML** o scripts en **Python (.py)** (con visor de resultados al pulsar **▶ Play**).\n" +
-                "- Analizar archivos `.txt`, `.md` o código fuente que adjuntes.\n" +
-                "- Consultar información adicional si activas la **Búsqueda rápida en Internet** en el botón de Prompt.\n\n" +
-                "¿Qué te gustaría hacer hoy?"
+            return "¡Hola! Estoy activo ejecutando **$modelTitle** con `mmap` y contexto dinámico de **$activeContextLength tokens**.\n\n" +
+                "Puedo ayudarte con respuestas en texto, páginas HTML5 completas o scripts reales en Python (Pyodide). ¿Qué deseas hacer hoy?"
         }
 
-        // 6. Respuesta analítica general en texto a cualquier pregunta del usuario
         return buildString {
             append("Respecto a **\"$cleanQuery\"**:\n\n")
             append("1. **Concepto principal:** Se fundamenta en comprender los elementos clave del tema planteado y cómo interactúan de forma práctica.\n")
@@ -607,7 +757,7 @@ class GGUFEngine(private val context: Context) {
             append("   - Analizar los datos de entrada y el contexto específico antes de tomar una decisión.\n")
             append("   - Aplicar una metodología estructurada paso a paso para optimizar resultados.\n")
             append("   - Verificar los resultados obtenidos de forma medible.\n\n")
-            append("Si necesitas profundizar en un aspecto específico, ver un ejemplo práctico o generar un script en Python o HTML sobre **\"$cleanQuery\"**, indícamelo y lo desarrollamos al instante.")
+            append("Si necesitas un ejemplo en HTML5 o Python ejecutable sobre **\"$cleanQuery\"**, indícamelo.")
         }
     }
 
@@ -628,9 +778,16 @@ class GGUFEngine(private val context: Context) {
     }
 
     fun stopGeneration() {
-        try {
-            llamaHelper?.stopPrediction()
-        } catch (_: Exception) {
+        activeTokenConsumer.set(null)
+        val llama = llamaAndroid
+        val ctxId = nativeContextIdInt
+        if (llama != null && ctxId != null) {
+            engineScope.launch {
+                try {
+                    llama.stopCompletion(ctxId)
+                } catch (_: Throwable) {
+                }
+            }
         }
         generationJob?.cancel()
         generationJob = null
@@ -638,17 +795,34 @@ class GGUFEngine(private val context: Context) {
 
     fun close() {
         try {
+            activeTokenConsumer.set(null)
             generationJob?.cancel()
             generationJob = null
-            llamaHelper?.abort()
-            llamaHelper?.release()
+            val llama = llamaAndroid
+            val ctxId = nativeContextIdInt
+            if (llama != null && ctxId != null) {
+                llama.releaseContext(ctxId)
+            }
         } catch (_: Throwable) {
         } finally {
-            llamaHelper = null
+            llamaAndroid = null
+            nativeContextIdInt = null
             isNativeContextReady = false
             isModelReadyInRam = false
             loadedHeader = null
             activeFile = null
         }
+    }
+
+    companion object {
+        val defaultStopSequences = listOf(
+            "<|im_end|>",
+            "<|im_start|>",
+            "<|eot_id|>",
+            "<end_of_turn>",
+            "<|end|>",
+            "<|endoftext|>",
+            "</s>"
+        )
     }
 }

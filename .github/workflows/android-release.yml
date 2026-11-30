@@ -1,27 +1,29 @@
-name: Build & Publish Otter Local LLM Release (Beta)
+name: Build & Publish Otter Local LLM Release (v1.0.2-beta)
 
 on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Nombre del Tag o Versión para la Release (ej. v1.0.1-beta o v1.0.1)'
-        required: false
-        default: 'v1.0.1-beta'
+        description: 'Tag de la release a publicar (ej. v1.0.2-beta)'
+        required: true
+        default: 'v1.0.2-beta'
   push:
     branches:
       - main
       - master
     tags:
-      - '**'
-  release:
-    types: [published, created, prereleased]
+      - 'v*'
 
 permissions:
   contents: write
 
+env:
+  EXPECTED_CERT_SHA256: "E9:7F:2A:39:16:1E:05:C7:BB:0B:1F:65:D6:6A:A9:5D:09:3C:AD:9C:29:92:C2:AE:68:9F:31:CE:AC:61:7E:82"
+  PYODIDE_VERSION: "0.27.7"
+
 jobs:
   build-release:
-    name: Build & Publish Production Release APK (No Debug)
+    name: Build, Verify Signature & Publish Release
     runs-on: ubuntu-latest
 
     steps:
@@ -30,17 +32,23 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Determine Release Tag
+      - name: Determine Release Tag & Mode
         id: determine_tag
         run: |
-          RAW_TAG="${{ github.event.release.tag_name || github.event.inputs.tag_name || github.ref_name || 'v1.0.1-beta' }}"
-          CLEAN_TAG=$(echo "$RAW_TAG" | tr -d ' ' | tr -d '\r' | tr -d '\n')
-          if [ -z "$CLEAN_TAG" ] || [ "$CLEAN_TAG" = "main" ] || [ "$CLEAN_TAG" = "master" ]; then
-            CLEAN_TAG="v1.0.1-beta"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            RAW_TAG="${{ github.event.inputs.tag_name }}"
+            SHOULD_PUBLISH="true"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            RAW_TAG="${{ github.ref_name }}"
+            SHOULD_PUBLISH="true"
+          else
+            RAW_TAG="ci-${GITHUB_SHA::7}"
+            SHOULD_PUBLISH="false"
           fi
-          echo "RELEASE_TAG=$CLEAN_TAG" >> $GITHUB_ENV
-          echo "RAW_TAG=$RAW_TAG" >> $GITHUB_ENV
-          echo "==> Using Release Tag: $CLEAN_TAG (Raw: $RAW_TAG)"
+          CLEAN_TAG=$(echo "$RAW_TAG" | tr -d ' \r\n')
+          echo "RELEASE_TAG=$CLEAN_TAG" >> "$GITHUB_ENV"
+          echo "SHOULD_PUBLISH=$SHOULD_PUBLISH" >> "$GITHUB_ENV"
+          echo "==> Tag: $CLEAN_TAG | Publish GitHub Release: $SHOULD_PUBLISH"
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -48,100 +56,150 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Setup Gradle 9.3.1
+      - name: Setup Gradle & Cache
         uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '9.3.1'
 
       - name: Ensure Android SDK environment
         run: |
-          echo "ANDROID_HOME=/usr/local/lib/android/sdk" >> $GITHUB_ENV
-          echo "ANDROID_SDK_ROOT=/usr/local/lib/android/sdk" >> $GITHUB_ENV
+          SDK_PATH="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_PATH" >> "$GITHUB_ENV"
 
-      - name: Prepare Release Signing Keystore
-        run: |
-          if [ -f "my-upload-key.jks" ]; then
-            echo "Keystore existente my-upload-key.jks encontrado en el repositorio. Usándolo directamente."
-          elif [ -n "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" ]; then
-            echo "Generando keystore desde secret RELEASE_KEYSTORE_BASE64..."
-            echo "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" | base64 -d > my-upload-key.jks
-          else
-            echo "Generando nuevo keystore my-upload-key.jks..."
-            keytool -genkeypair -v \
-              -keystore my-upload-key.jks \
-              -alias upload \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -storepass otterrelease123 \
-              -keypass otterrelease123 \
-              -dname "CN=diero777, OU=OtterLocalLLM, O=diero777, L=Global, S=Global, C=US"
-          fi
-          echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/my-upload-key.jks" >> $GITHUB_ENV
-          echo "STORE_PASSWORD=otterrelease123" >> $GITHUB_ENV
-          echo "KEY_PASSWORD=otterrelease123" >> $GITHUB_ENV
-
-      - name: Build Release APK and AAB with Gradle
+      - name: Decode Release Keystore from GitHub Secrets (No Fallback)
         env:
-          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
-          STORE_PASSWORD: otterrelease123
-          KEY_PASSWORD: otterrelease123
+          SECRET_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          SECRET_STORE_PASS: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          SECRET_KEY_PASS: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
-          if [ -f "./gradlew" ]; then
-            chmod +x gradlew
-          fi
-          
-          if [ -x "./gradlew" ] && [ -f "./gradle/wrapper/gradle-wrapper.jar" ]; then
-            echo "Usando ./gradlew wrapper..."
-            ./gradlew :app:assembleRelease :app:bundleRelease --no-daemon --stacktrace
-          else
-            echo "Usando gradle global del runner..."
-            gradle :app:assembleRelease :app:bundleRelease --no-daemon --stacktrace
+          set -euo pipefail
+          if [ -z "$SECRET_KEYSTORE_B64" ] || [ -z "$SECRET_STORE_PASS" ] || [ -z "$SECRET_KEY_PASS" ]; then
+            echo "::error::Faltan secrets obligatorios de firma (RELEASE_KEYSTORE_BASE64, RELEASE_STORE_PASSWORD y/o RELEASE_KEY_PASSWORD). No se generará una clave nueva para evitar romper la firma del APK."
+            exit 1
           fi
 
-      - name: Organize Release Binaries
+          KEYSTORE_FILE="${RUNNER_TEMP}/my-upload-key.jks"
+          printf '%s' "$SECRET_KEYSTORE_B64" | tr -d ' \r\n' | base64 -d > "$KEYSTORE_FILE"
+
+          if [ ! -s "$KEYSTORE_FILE" ]; then
+            echo "::error::El keystore decodificado está vacío. Verifica el valor Base64 de RELEASE_KEYSTORE_BASE64."
+            exit 1
+          fi
+
+          echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+          echo "STORE_PASSWORD=$SECRET_STORE_PASS" >> "$GITHUB_ENV"
+          echo "KEY_PASSWORD=$SECRET_KEY_PASS" >> "$GITHUB_ENV"
+          echo "==> Keystore decodificado correctamente en RUNNER_TEMP (alias esperado: upload)."
+
+      - name: Download Offline Pyodide Core Runtime (v${{ env.PYODIDE_VERSION }})
         run: |
+          set -euo pipefail
+          PY_DIR="app/src/main/assets/pyodide"
+          mkdir -p "$PY_DIR"
+          TARBALL="${RUNNER_TEMP}/pyodide-core-${PYODIDE_VERSION}.tar.bz2"
+          URL="https://github.com/pyodide/pyodide/releases/download/${PYODIDE_VERSION}/pyodide-core-${PYODIDE_VERSION}.tar.bz2"
+
+          echo "==> Descargando Pyodide core ${PYODIDE_VERSION} desde $URL ..."
+          curl -fSL --retry 3 --retry-delay 5 -o "$TARBALL" "$URL"
+
+          EXTRACT_DIR="${RUNNER_TEMP}/pyodide_extract"
+          mkdir -p "$EXTRACT_DIR"
+          tar -xjf "$TARBALL" -C "$EXTRACT_DIR"
+
+          REQUIRED_FILES=(
+            "pyodide.js"
+            "pyodide.asm.js"
+            "pyodide.asm.wasm"
+            "python_stdlib.zip"
+            "pyodide-lock.json"
+          )
+
+          for FILE in "${REQUIRED_FILES[@]}"; do
+            FOUND=$(find "$EXTRACT_DIR" -maxdepth 3 -type f -name "$FILE" | head -n 1)
+            if [ -z "$FOUND" ]; then
+              echo "::error::No se encontró el archivo requerido de Pyodide: $FILE"
+              exit 1
+            fi
+            cp "$FOUND" "$PY_DIR/$FILE"
+          done
+
+          echo "==> Assets de Pyodide listos en $PY_DIR:"
+          ls -lh "$PY_DIR"
+
+      - name: Run Unit Tests
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Build Release APK and AAB
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease :app:bundleRelease --no-daemon --stacktrace
+
+      - name: Verify APK Signing Certificate SHA-256 (Mandatory)
+        run: |
+          set -euo pipefail
+          APK_FILE="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK_FILE" ]; then
+            echo "::error::No se encontró el APK compilado en $APK_FILE"
+            exit 1
+          fi
+
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -type f -name "apksigner" | sort -V | tail -n 1)
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::No se encontró apksigner en $ANDROID_HOME/build-tools"
+            exit 1
+          fi
+
+          echo "==> Verificando firma con $APKSIGNER ..."
+          CERT_OUTPUT=$("$APKSIGNER" verify --print-certs "$APK_FILE")
+          echo "$CERT_OUTPUT"
+
+          RAW_SHA256=$(echo "$CERT_OUTPUT" | grep -i "SHA-256 digest:" | head -n 1 | awk -F': ' '{print $2}' | tr -d ' \r\n:' | tr '[:lower:]' '[:upper:]')
+          EXPECTED_NORMALIZED=$(echo "$EXPECTED_CERT_SHA256" | tr -d ' \r\n:' | tr '[:lower:]' '[:upper:]')
+
+          echo "SHA-256 obtenido : $RAW_SHA256"
+          echo "SHA-256 esperado : $EXPECTED_NORMALIZED"
+
+          if [ -z "$RAW_SHA256" ] || [ "$RAW_SHA256" != "$EXPECTED_NORMALIZED" ]; then
+            echo "::error::La huella SHA-256 del APK firmado NO coincide con el certificado oficial de Otter Local LLM. Abortando publicación."
+            exit 1
+          fi
+          echo "✅ Firma verificada correctamente: el APK conserva exactamente la misma identidad criptográfica."
+
+      - name: Prepare Single Named Release Binaries
+        run: |
+          set -euo pipefail
           mkdir -p release
-          TAG="${{ env.RELEASE_TAG }}"
-          
-          # Copiar con nombre versionado exacto
+          rm -f release/*.apk release/*.aab
+          TAG="${RELEASE_TAG}"
           cp app/build/outputs/apk/release/app-release.apk "release/Otter-Local-LLM-${TAG}-release.apk"
-          cp app/build/outputs/apk/release/app-release.apk "${TAG}-release.apk"
           cp app/build/outputs/bundle/release/app-release.aab "release/Otter-Local-LLM-${TAG}-release.aab"
-          
-          # Copiar con nombres estándar adicionales
-          cp app/build/outputs/apk/release/app-release.apk "release/Otter-Local-LLM-v1.0.1-beta-release.apk"
-          cp app/build/outputs/apk/release/app-release.apk "Otter-Local-LLM-release.apk"
-          
-          echo "Listado de binarios listos en release/:"
           ls -lh release/
 
-      - name: Upload Release APK as GitHub Action Artifact
+      - name: Upload Release APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Otter-Local-LLM-${{ env.RELEASE_TAG }}-APK
-          path: app/build/outputs/apk/release/app-release.apk
+          path: release/Otter-Local-LLM-${{ env.RELEASE_TAG }}-release.apk
           if-no-files-found: error
 
-      - name: Upload Release AAB as GitHub Action Artifact
+      - name: Upload Release AAB Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Otter-Local-LLM-${{ env.RELEASE_TAG }}-AAB
-          path: app/build/outputs/bundle/release/app-release.aab
-          if-no-files-found: warn
+          path: release/Otter-Local-LLM-${{ env.RELEASE_TAG }}-release.aab
+          if-no-files-found: error
 
-      - name: Attach APK and AAB to GitHub Release
+      - name: Publish GitHub Release (Tags v* and Manual Dispatch Only)
+        if: env.SHOULD_PUBLISH == 'true'
         uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'release' || github.event_name == 'workflow_dispatch'
         with:
-          tag_name: ${{ github.event.release.tag_name || env.RELEASE_TAG }}
+          tag_name: ${{ env.RELEASE_TAG }}
           name: "🦦 Otter Local LLM ${{ env.RELEASE_TAG }} (Release APK)"
           body_path: RELEASE_NOTES_BETA.md
           prerelease: true
           draft: false
-          fail_on_unmatched_files: false
+          fail_on_unmatched_files: true
           files: |
-            release/*.apk
-            release/*.aab
-            app/build/outputs/apk/release/*.apk
-            app/build/outputs/bundle/release/*.aab
+            release/Otter-Local-LLM-${{ env.RELEASE_TAG }}-release.apk
+            release/Otter-Local-LLM-${{ env.RELEASE_TAG }}-release.aab

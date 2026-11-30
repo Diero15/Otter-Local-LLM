@@ -6,6 +6,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.StopCircle
@@ -46,12 +47,12 @@ fun RamMonitorScreen(
             Spacer(modifier = Modifier.width(10.dp))
             Column {
                 Text(
-                    text = "Optimización de RAM & Telemetría",
+                    text = "Gestión Real de RAM & Telemetría",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "Monitoreo en vivo de RAM física, Heap Nativo C++ (JNI/MediaPipe) y prevención de OOM.",
+                    text = "Monitoreo de RAM física, pesos mmap, caché KV, contexto dinámico y protección OOM.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -120,7 +121,70 @@ fun RamMonitorScreen(
             }
         }
 
-        // Tarjeta de Heap Nativo C++ (MediaPipe) vs Heap JVM
+        // Tarjeta de Estimación Real del Modelo: Pesos (mmap) + Caché KV + Margen
+        ElevatedCard(
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Desglose Estimado del Modelo",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = "Contexto dinámico: ${memorySnapshot.dynamicContextLength} tok",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    MetricColumn(
+                        label = "Pesos (mmap)",
+                        value = "${memorySnapshot.estimatedMmapWeightsMb} MB"
+                    )
+                    MetricColumn(
+                        label = "Caché KV (f16)",
+                        value = "${memorySnapshot.estimatedKvCacheMb} MB"
+                    )
+                    MetricColumn(
+                        label = "Margen OS/LMK",
+                        value = "${memorySnapshot.estimatedSafetyMarginMb} MB"
+                    )
+                }
+
+                Text(
+                    text = buildString {
+                        append("• Carga con use_mmap=true y use_mlock=false: el kernel puede descartar y releer páginas de pesos sin bloquear RAM anónima.\n")
+                        append("• Sesión KV en caché de disco: ")
+                        append(if (memorySnapshot.hasSavedSessionCache) "Guardada en cacheDir (lista para restaurar)." else "Se guardará automáticamente al pausar o liberar por RAM baja.")
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        // Tarjeta de Heap Nativo C++ vs Heap JVM + Acciones
         ElevatedCard(
             shape = RoundedCornerShape(16.dp),
             modifier = Modifier.fillMaxWidth()
@@ -227,16 +291,55 @@ fun RamMonitorScreen(
                 }
 
                 Text(
-                    text = "• Mutex Nativo (engineMutex): Serializa la inicialización y cierre de LlmInference para evitar doble reserva de RAM (+2.5 GB simultáneos).",
+                    text = "• Contexto dinámico (n_ctx): se ajusta automáticamente entre 512 y 4096 tokens según availMem, lowMemory y el tamaño del archivo GGUF.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 Text(
-                    text = "• ComponentCallbacks2 (onTrimMemory): Si Android reporta TRIM_MEMORY_RUNNING_CRITICAL, el motor descarga automáticamente los pesos en C++ si no está generando.",
+                    text = "• Descarga proactiva + sesión KV: ante TRIM_MEMORY_RUNNING_LOW / CRITICAL o tras 2 min en segundo plano, guarda el contexto en cacheDir, libera el modelo y lo recarga bajo demanda al volver.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 Text(
-                    text = "• Streaming Desacoplado: El flujo de tokens se emite sobre un StateFlow ligero sin escribir en SQLite/Room hasta completar la respuesta (done = true).",
+                    text = "• Ventana deslizante de historial: recorta mensajes antiguos con resumen compacto antes de enviar el prompt para no saturar la caché KV.",
                     style = MaterialTheme.typography.bodySmall
+                )
+            }
+        }
+
+        // Tarjeta Informativa Honesta sobre "RAM Plus / RAM Expandible"
+        OutlinedCard(
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.outlinedCardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+            )
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.Default.Info,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Sobre \"RAM Plus / RAM expandible\"",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                Text(
+                    text = "La función \"RAM Plus\" o \"RAM expandible\" del fabricante es memoria swap/zram gestionada exclusivamente por el kernel de Android: ayuda al sistema operativo globalmente a mantener otras apps abiertas, pero ninguna app normal puede controlarla ni reservar swap directo.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "La forma más efectiva y real de ahorrar memoria y evitar cierres es elegir modelos más pequeños (0.5B–2B) o con cuantización Q4_K_M, aprovechando la carga por mmap.",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium
                 )
             }
         }
