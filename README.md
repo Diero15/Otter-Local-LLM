@@ -1,4 +1,4 @@
-# 🦦 Otter Local LLM (`v1.0.2-beta`)
+# 🦦 Otter Local LLM (`v1.0.3-beta`)
 
 <p align="center">
   <img src="public/assets/aistudio/otterLLMblanco_af27c1ec.png" alt="Otter Local LLM Logo" width="160" />
@@ -6,44 +6,55 @@
 
 <p align="center">
   <b>Estudio de Inteligencia Artificial Local (Edge AI) & OpenCode Cloud para Android</b><br/>
-  Ejecuta modelos <b>GGUF</b> localmente en RAM mediante <code>llama.cpp</code> (con <code>mmap</code> y anti-bucles) o conecta <b>OpenCode Cloud AI</b>, con visor en vivo de <b>HTML5+CSS+JS</b> y <b>Python real (Pyodide WASM offline)</b>.
+  Ejecuta modelos <b>GGUF</b> directamente desde el almacenamiento con <b>mmap</b>, memoria por niveles (almacenamiento → RAM → VRAM) y aceleración <b>GPU Vulkan</b> (Mali/Adreno) mediante un motor nativo propio sobre <code>llama.cpp</code> + JNI. Incluye visor en vivo de <b>HTML5+CSS+JS</b>, <b>Python real (Pyodide WASM offline)</b> y consola <b>PHP offline</b>.
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Versi%C3%B3n-v1.0.2--beta-f59e0b?style=for-the-badge" alt="Versión v1.0.2-beta" />
+  <img src="https://img.shields.io/badge/Versi%C3%B3n-v1.0.3--beta-f59e0b?style=for-the-badge" alt="Versión v1.0.3-beta" />
   <img src="https://img.shields.io/badge/Build-Release%20APK-10b981?style=for-the-badge" alt="Build Release" />
   <img src="https://img.shields.io/badge/Android-7.0%2B%20(API%2024%2B)-3ddc84?style=for-the-badge&logo=android&logoColor=white" alt="Android 7.0+" />
+  <img src="https://img.shields.io/badge/ABI-arm64--v8a-0ea5e9?style=for-the-badge" alt="arm64-v8a" />
   <img src="https://img.shields.io/badge/Package-com.diero777.otterlocalllm-0ea5e9?style=for-the-badge" alt="Package ID" />
 </p>
 
 ---
 
-## 🌟 Novedades Principales en `v1.0.2-beta`
+## 🌟 Novedades Principales en `v1.0.3-beta`
 
-1. **Python real offline con Pyodide (CPython WebAssembly) + Auto-Bundler Web (`CodeBundler`):**
-   - Ejecución real de Python 3 (stdlib, diccionarios, clases, comprensiones, `input()`, tracebacks reales en rojo y proyectos multi-archivo) usando Pyodide `v0.27.7` servido offline vía `WebViewAssetLoader`.
-   - Límite de tiempo de 20 segundos y botón **Detener** con recreación de WebView para proteger la app ante bucles infinitos.
-   - Parser Markdown robusto (```` ``` ```` y `~~~`, bloques sin cerrar y lenguaje + nombre de archivo) y empaquetador automático que combina HTML + CSS + JS separados en un único paquete ejecutable (`HTML+CSS+JS combinado`).
-   - Nueva plantilla **"Modo código ejecutable"** optimizada para modelos de 1B–4B.
-   - **Ejecución multi-mensaje:** si el modelo parte un documento en varios mensajes consecutivos del asistente, el botón **Play** del último mensaje empaqueta y ejecuta el documento completo (HTML+CSS+JS combinado o Python multi-bloque). Cada mensaje se parsea por separado para que un bloque sin cerrar no se "coma" el siguiente.
-   - **Prompt compacto para modelos ≤2B:** las instrucciones largas de sistema se reducen a una regla breve y se omite el resumen de historial, para que los modelos pequeños no repitan el prompt. La longitud de respuesta se recorta además al espacio libre de la ventana KV, evitando el *context shift* que expulsa el system prompt.
+#### 1. 🧠 Motor nativo propio (llama.cpp + JNI + Vulkan)
+- Se eliminó la dependencia del AAR `llamacpp-kotlin` y se integró un **puente JNI propio (`libotterllama.so`)** sobre `llama.cpp` compilado para **arm64-v8a** con **Vulkan**.
+- Se empaquetan las variantes de CPU con **KleidiAI** (`libggml-cpu-android_armv8.x/armv9.x`) con kernels optimizados `dotprod`/`i8mm`/SME según el chip.
+- Binarios alineados a **16 KB** (`p_align 0x4000`), compatibles con teléfonos con páginas de 16 KB.
 
-2. **Protección Anti-Bucles en 2 Capas:**
-   - **Capa 1 (llama.cpp JNI):** Parámetros reales de muestreo configurables en UI (`temperature`, `topK`, `topP`, `minP`, `repeatPenalty`, `repeatLastN`, `presencePenalty`), perfil automático anti-bucles para modelos ≤2B (`repeatPenalty=1.20`, `temp=0.60`, `topK=30`) y *stop sequences* por familia de modelo (`ChatML`, `Llama 3`, `Gemma`, `Phi-3`, `Mistral`).
-   - **Capa 2 (`LoopDetector` independiente):** Revisa la salida cada ~32 tokens, corta bucles de repetición, recorta el texto repetido y reintenta automáticamente una vez con mayor penalización.
+#### 2. 🎮 Aceleración GPU real (Mali / Adreno) + corrección crítica
+- **Corregida la carga del backend Vulkan:** `llama.cpp` solo descubre backends `libggml-vulkan-<variante>.so`; ahora `libggml-vulkan.so` se carga explícitamente y se registra en logcat.
+- Nuevo diagnóstico **"Backend nativo"** en la pantalla RAM & Motor: muestra si Vulkan se cargó y qué dispositivos existen (`[GPU] Vulkan0 (Mali-…) | [CPU] CPU`).
+- Nuevo **slider de capas en GPU (VRAM)** de 10% a 100%, calculado con el `block_count` real de la cabecera GGUF.
+- Con GPU activa se usa **flash-attention** y caché KV **q8_0** para reducir el consumo de RAM.
 
-3. **Gestión Realista de RAM:**
-   - **Modo de carga seleccionable en la pantalla RAM Monitor:**
-     - **Almacenamiento (mmap):** `use_mmap=true` + `use_mlock=false`. Los pesos quedan respaldados por el archivo GGUF y el kernel trae solo las páginas que se usan, pudiendo descartar las frías. Permite cargar modelos más grandes que la RAM libre y habilita el *streaming de expertos* en modelos MoE (solo se leen del almacenamiento los expertos activos de cada token).
-     - **RAM completa (mlock):** `use_mmap=false` + `use_mlock=true`. Copia y fija todo el modelo en RAM: es más rápido, pero solo si el modelo cabe con holgura.
-   - Detección de arquitecturas **MoE** desde la cabecera GGUF (`expert_count` / `expert_used_count`) y recorte automático de `n_ctx` al contexto máximo entrenado del modelo.
-   - Cálculo dinámico de ventana de contexto (`n_ctx` entre 512 y 4096) según `ActivityManager.MemoryInfo`, tamaño del modelo y modo de carga, con recorte deslizante del historial.
-   - Descarga proactiva ante `onTrimMemory(LOW/CRITICAL)` o tras 2 minutos en segundo plano, guardando la sesión KV en `cacheDir` y recargando bajo demanda al volver.
-   - Monitor de RAM con desglose estimado (**Pesos mmap + Caché KV + Margen OS/LMK**) y explicación transparente sobre *"RAM Plus / RAM expandible"*.
+#### 3. 🧩 Memoria por niveles (almacenamiento → RAM → VRAM)
+- **Switches reales** en RAM & Motor:
+  - **Cargar pesos desde almacenamiento (mmap):** pesos leídos bajo demanda desde el archivo GGUF.
+  - **RAM completa (mlock):** fija todo el modelo en RAM (solo si cabe con holgura).
+  - **Aceleración GPU (Vulkan).**
+- Al cambiar un switch o un slider, el modelo activo **se recarga automáticamente** para aplicar el cambio.
+- **Línea "Activo ahora"** con el estado real del motor: `mmap/mlock • GPU Vulkan (dispositivo) • contexto • hilos`.
+- Control de caché de páginas con `posix_fadvise`: **"Soltar pesos de RAM"** y **"Precargar en RAM"**.
+- Contexto dinámico (`n_ctx` 512–4096) según RAM libre, tamaño del modelo y modo de carga; recorte al contexto entrenado del modelo.
+- Detección de arquitecturas **MoE** (`expert_count` / `expert_used_count`) con streaming de expertos en modo mmap.
 
-4. **Visión Multimodal / OCR & OpenCode Cloud AI:**
-   - Adjunta fotos mediante el Android Photo Picker (sin permisos invasivos) para análisis visual y OCR.
-   - Alterna entre motor local GGUF offline y modelos en la nube de OpenCode (tiers Gratis, Go y Premium).
+#### 4. ⚙️ Ajuste fino de rendimiento
+- Nuevo **slider de hilos de CPU** (`n_threads`): automático (mitad de núcleos, máx. 6) o manual de 1 a N núcleos. Se aplica en la siguiente respuesta sin recargar el modelo (`llama_set_n_threads`).
+- Diagnóstico en la línea del motor: `mmap/mlock • GPU Vulkan (X/Y capas) • hilos • carga ms + contexto ms`.
+
+#### 5. 💬 Chat limpio y consolas offline
+- **Chat sin mensajes precargados** de ningún tipo; solo responde el modelo real.
+- Sin respuestas sintéticas ("soul"/plantillas): si el motor falla, se muestra el error real.
+- **Consola Python offline** con Pyodide `0.27.7` y **consola PHP offline** con `php-wasm 8.4.1` empaquetadas en el APK.
+- Empaquetado multi-mensaje de código (HTML+CSS+JS o Python multi-archivo) y plantilla **"Modo código ejecutable"**.
+- Protección anti-bucles (`LoopDetector`) y prompt compacto para modelos ≤2B.
+
+> Esta versión consolida además lo presentado en `v1.0.2-beta`: Python real offline con Pyodide, consolas sin conexión, anti-bucles en dos capas, gestión dinámica de RAM y soporte de OpenCode Cloud AI.
 
 ---
 
@@ -56,17 +67,34 @@
 | **GGUF Local (2B – 3.8B Q4_K_M)** | 6 GB – 8 GB RAM | Snapdragon 7+ Gen 2 / Dimensity 8000+ | 5 GB |
 | **GGUF Local (7B – 8B Q4_K_M)** | 12 GB – 16 GB RAM | Snapdragon 8 Gen 2 / 3 / Elite | 10 GB |
 
-> **Arquitectura requerida para motor local GGUF:** Android 7.0+ (API 24+) de 64 bits (`arm64-v8a` o `x86_64`).
+> **Arquitectura requerida para el motor local GGUF:** Android 7.0+ (API 24+) de 64 bits **`arm64-v8a`**.
 
 ---
 
-## 🔐 Releases Firmados en GitHub Actions
+## 📥 Descarga e Instalación
 
-Consulta la guía completa en [`release/README_RELEASE.md`](release/README_RELEASE.md) para configurar los 3 GitHub Secrets (`RELEASE_KEYSTORE_BASE64`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_PASSWORD`), publicar tags `v*` y verificar la huella SHA-256 del APK:
+Los APK y AAB se publican en la sección de **[Releases](https://github.com/Diero15/Otter-Local-LLM/releases)** del repositorio.
 
-```text
-E9:7F:2A:39:16:1E:05:C7:BB:0B:1F:65:D6:6A:A9:5D:09:3C:AD:9C:29:92:C2:AE:68:9F:31:CE:AC:61:7E:82
-```
+- Descarga el APK de la versión más reciente (`Otter-Local-LLM-v1.0.3-beta-release.apk` o la variante local `-release-local.apk`).
+- Si tienes instalada una versión anterior firmada con otro certificado, **desinstálala antes de instalar**.
+- Tras abrir la app, revisa **RAM & Motor → "Backend nativo"** para confirmar si Vulkan está disponible en tu teléfono.
+
+---
+
+## 📚 Documentación
+
+- [`docs/RENDIMIENTO_Y_HILOS.md`](docs/RENDIMIENTO_Y_HILOS.md) — guía de rendimiento, hilos de CPU, capas GPU y diagnóstico Vulkan.
+- [`docs/MODELOS_MOE_LIGEROS.md`](docs/MODELOS_MOE_LIGEROS.md) — modelos MoE ligeros compatibles.
+- [`RELEASE_NOTES_BETA.md`](RELEASE_NOTES_BETA.md) — notas completas de la última versión.
+- [`release/README_RELEASE.md`](release/README_RELEASE.md) — guía de releases y firma con GitHub Actions.
+
+---
+
+## 🔐 Firmas y Releases en GitHub Actions
+
+Las releases se compilan y publican con el workflow [`.github/workflows/android-release.yml`](.github/workflows/android-release.yml). La firma oficial se configura **únicamente** mediante GitHub Secrets (`RELEASE_KEYSTORE_BASE64`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_PASSWORD` y, opcionalmente, `RELEASE_CERT_SHA256` para verificar la huella del APK). **No se almacena ningún keystore ni contraseña en el repositorio.**
+
+Consulta [`release/README_RELEASE.md`](release/README_RELEASE.md) para configurar los Secrets y publicar una release con un tag `v*` o mediante `workflow_dispatch`.
 
 ---
 
@@ -74,5 +102,6 @@ E9:7F:2A:39:16:1E:05:C7:BB:0B:1F:65:D6:6A:A9:5D:09:3C:AD:9C:29:92:C2:AE:68:9F:31
 
 - **Aplicación:** `Otter Local LLM`
 - **Application ID:** `com.diero777.otterlocalllm`
-- **Versión:** `1.0.2-beta` (`versionCode = 4`)
+- **Versión:** `1.0.3-beta` (`versionCode = 5`)
+- **Arquitectura:** `arm64-v8a`
 - **Autor:** `diero777`

@@ -68,22 +68,23 @@ IMPORTANTE: una app Android normal **no puede** crear ni usar swap/RAM virtual p
 5. **Guardado de contexto en disco** (opcional, solo si la lib lo soporta, p. ej. `llama_state_save_file`): guardar el estado de la conversación en `cacheDir` al descargar el modelo y restaurarlo al recargar, para no reprocesar el prompt.
 6. En `RamMonitorScreen` agrega un texto breve explicando que "RAM Plus / RAM expandible" del fabricante es swap del sistema operativo: ayuda al sistema globalmente, pero la app no la controla; y que la mejor forma de ahorrar RAM es usar modelos más pequeños/cuantizados (Q4_K_M).
 
+> **Nota de seguridad (actualización):** El antiguo keystore `my-upload-key.jks` y su contraseña estuvieron expuestos en el historial público de Git y han sido purgados del repositorio. Se consideran **comprometidos** y no deben reutilizarse. Crea una clave nueva para firmar y guárdala solo en GitHub Secrets (ver `release/README_RELEASE.md`).
+
 ## TAREA 4 — Dejar todo listo para GitHub y que el APK conserve SIEMPRE la misma firma
 
 ### Diagnóstico del workflow actual (`.github/workflows/android-release.yml`)
 - Si `my-upload-key.jks` no está en el repo ni en el secret `RELEASE_KEYSTORE_BASE64`, el workflow **genera un keystore nuevo** → el APK sale con otra firma y Android rechaza actualizarlo sobre la versión instalada. Hay que eliminar ese fallback: si falta la clave, el workflow debe FALLAR con un mensaje claro.
-- El `.jks` y las contraseñas (`REDACTED_SECRET`) están en el repositorio/workflow en texto plano. Cualquiera con acceso al repo puede firmar apps como tú. Solución: sacar la clave del repo y usar GitHub Secrets.
+- El `.jks` y las contraseñas están en el repositorio/workflow en texto plano. Cualquiera con acceso al repo puede firmar apps como tú. Solución: sacar la clave del repo y usar GitHub Secrets.
 - El workflow corre en cada push a main/master, en cada tag y en cada release → puede publicar releases duplicadas. Limitar la publicación a `workflow_dispatch` y a tags `v*`; en push a main solo compilar y subir artifact.
 
 ### Cambios requeridos
-1. **NO cambies la clave actual.** El keystore `my-upload-key.jks` (alias `upload`) debe seguir siendo el mismo para mantener la firma. Huella SHA-256 del certificado actual, que debe ser la de todo APK que se publique:
-   `E9:7F:2A:39:16:1E:05:C7:BB:0B:1F:65:D6:6A:A9:5D:09:3C:AD:9C:29:92:C2:AE:68:9F:31:CE:AC:61:7E:82`
-2. Workflow: leer el keystore ÚNICAMENTE de los secrets `RELEASE_KEYSTORE_BASE64`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_PASSWORD` (alias fijo `upload`). Sin fallback que genere claves. Decodificar a `$RUNNER_TEMP/my-upload-key.jks` y exportar `KEYSTORE_PATH`, `STORE_PASSWORD`, `KEY_PASSWORD` por `$GITHUB_ENV`. Quitar `my-upload-key.jks` del control de versiones (`git rm --cached`) y añadir `*.jks`, `*.keystore` a `.gitignore`.
-3. **Verificación de firma obligatoria** al final del build: con `apksigner verify --print-certs` (build-tools del SDK) extraer el SHA-256 del certificado del APK y compararlo con la huella de arriba (guárdala como variable `EXPECTED_CERT_SHA256` del workflow). Si no coincide, el job falla y NO publica nada.
-4. `app/build.gradle.kts`: dejar `signingConfigs` y `signingConfig` como están. Subir `versionCode` a 4 y `versionName` a `"1.0.2-beta"`. Mantener `applicationId` sin cambios.
+1. **Genera una clave nueva** (no reutilices la clave filtrada) y guarda el keystore fuera del repositorio. Configura su huella SHA-256 como `RELEASE_CERT_SHA256` para que el workflow verifique que todo APK publicado use esa firma.
+2. Workflow: leer el keystore ÚNICAMENTE de los secrets `RELEASE_KEYSTORE_BASE64`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_PASSWORD` (alias fijo `upload`). Decodificar a `$RUNNER_TEMP/otter-release-key.jks` y exportar `KEYSTORE_PATH`, `STORE_PASSWORD`, `KEY_PASSWORD` por `$GITHUB_ENV`. Mantener `*.jks` y `*.keystore` en `.gitignore`.
+3. **Verificación de firma obligatoria** al final del build: con `apksigner verify --print-certs` (build-tools del SDK) extraer el SHA-256 del certificado del APK y compararlo con `RELEASE_CERT_SHA256`. Si no coincide, el job falla y NO publica nada.
+4. `app/build.gradle.kts`: dejar `signingConfigs` y `signingConfig` como están. Subir `versionCode` a 5 y `versionName` a `"1.0.3-beta"`. Mantener `applicationId` sin cambios.
 5. Un solo nombre de archivo de salida: `Otter-Local-LLM-${TAG}-release.apk` (y `.aab`). Eliminar las copias duplicadas con nombres fijos viejos (`v1.0.1-beta`).
 6. Cachear Gradle (ya usa `setup-gradle`), mantener JDK 21, y agregar el paso de descarga de Pyodide de la Tarea 1-C.
-7. Actualizar `RELEASE_NOTES_BETA.md` y `README.md` con los cambios de v1.0.2-beta, y crear `release/README_RELEASE.md` actualizado con: cómo crear los 3 secrets, cómo generar el base64 (`base64 -w0 my-upload-key.jks`), cómo lanzar el release (`git tag v1.0.2-beta && git push --tags`) y cómo verificar la huella del APK en el teléfono/PC (`apksigner verify --print-certs`).
+7. Actualizar `RELEASE_NOTES_BETA.md`, `README.md` y `release/README_RELEASE.md` con los cambios de v1.0.3-beta: cómo crear los secrets (`base64 -w0 otter-release-key.jks`), cómo lanzar el release (`git tag v1.0.3-beta && git push origin v1.0.3-beta`) y cómo verificar la huella del APK en el teléfono/PC (`apksigner verify --print-certs`).
 8. Asegurar que `./gradlew :app:assembleRelease` y `:app:testDebugUnitTest` pasan. Si algún test existente falla por tus cambios, corrígelo.
 
 ## ENTREGABLE

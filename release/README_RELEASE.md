@@ -1,75 +1,91 @@
-# 🔐 Guía de Releases y Firma Consistente — Otter Local LLM (`v1.0.2-beta`)
+# 🔐 Guía de Releases y Firma Consistente — Otter Local LLM (`v1.0.3-beta`)
 
-Esta guía documenta cómo mantener **siempre la misma firma criptográfica** en todos los APKs/AABs de **Otter Local LLM** (`com.diero777.otterlocalllm`) sin exponer el archivo `.jks` ni contraseñas en el repositorio.
+Esta guía documenta cómo mantener **siempre la misma firma criptográfica** en todos los APKs/AABs de **Otter Local LLM** (`com.diero777.otterlocalllm`) sin exponer el keystore ni contraseñas en el repositorio.
 
----
-
-## 1. Identidad del Certificado Oficial (NO cambiar)
-
-- **Alias:** `upload`
-- **Application ID:** `com.diero777.otterlocalllm`
-- **Huella SHA-256 oficial:**
-  ```text
-  E9:7F:2A:39:16:1E:05:C7:BB:0B:1F:65:D6:6A:A9:5D:09:3C:AD:9C:29:92:C2:AE:68:9F:31:CE:AC:61:7E:82
-  ```
-
-El workflow `.github/workflows/android-release.yml` **fallará automáticamente** si faltan los secrets o si el APK compilado no coincide exactamente con esta huella SHA-256 (no existe fallback que genere claves nuevas).
+> ⚠️ **Aviso de seguridad importante:** el antiguo keystore `my-upload-key.jks` y su contraseña estuvieron públicos en el historial de Git (tag `v1.0.2-beta` y anteriores). Fueron eliminados del historial mediante reescritura de Git y los tags fueron actualizados, pero **cualquier copia antigua (clones, forks, cachés de GitHub) debe considerarse comprometida**. **No reutilices esa clave ni su contraseña**: genera un keystore nuevo para las próximas releases y configura sus datos únicamente en GitHub Secrets.
 
 ---
 
-## 2. Convertir tu Keystore a Base64
+## 1. Crear un Keystore Nuevo (solo una vez)
 
-En tu computadora (donde guardas tu respaldo privado de `my-upload-key.jks`), ejecuta:
+Genera el keystore en tu PC, **fuera del repositorio** (o en la raíz del repo, ya que `.gitignore` bloquea `*.jks` y `*.keystore`). Usa el alias fijo `upload` y contraseñas fuertes:
+
+```bash
+keytool -genkeypair -v \
+  -keystore otter-release-key.jks \
+  -storetype PKCS12 \
+  -keyalg RSA \
+  -keysize 2048 \
+  -validity 10000 \
+  -alias upload \
+  -dname "CN=Otter Local LLM, OU=Diero777, O=OtterStudio, C=US"
+```
+
+Guarda un respaldo seguro de `otter-release-key.jks` y de sus contraseñas. Si pierdes este archivo no podrás publicar actualizaciones que se instalen encima de la versión firmada con él.
+
+Obtén la huella SHA-256 del certificado nuevo (la usarás como `RELEASE_CERT_SHA256`):
+
+```bash
+keytool -list -v -keystore otter-release-key.jks -alias upload
+```
+
+Copia la línea `SHA256:` y pásala a mayúsculas sin dos puntos ni espacios, por ejemplo `AB12CD34...`.
+
+---
+
+## 2. Convertir el Keystore a Base64
 
 ```bash
 # Linux / Git Bash / WSL:
-base64 -w0 my-upload-key.jks
+base64 -w0 otter-release-key.jks
 
 # macOS:
-base64 -i my-upload-key.jks | tr -d '\n'
+base64 -i otter-release-key.jks | tr -d '\n'
 ```
 
 Copia la cadena Base64 resultante en una sola línea (sin espacios ni saltos de línea).
 
 ---
 
-## 3. Crear los 3 Secrets en GitHub
+## 3. Crear los Secrets en GitHub
 
 En tu repositorio de GitHub ve a:
 **Settings → Secrets and variables → Actions → New repository secret**
 
-Crea exactamente estos 3 secrets:
+Crea estos secrets:
 
 | Nombre del Secret | Valor |
 | :--- | :--- |
 | `RELEASE_KEYSTORE_BASE64` | El texto Base64 de una sola línea generado en el paso 2 |
-| `RELEASE_STORE_PASSWORD` | La contraseña del keystore (`storePassword` de `my-upload-key.jks`) |
-| `RELEASE_KEY_PASSWORD` | La contraseña de la clave `upload` (`keyPassword` de `my-upload-key.jks`) |
+| `RELEASE_STORE_PASSWORD` | La contraseña del keystore (`storePassword`) |
+| `RELEASE_KEY_PASSWORD` | La contraseña de la clave `upload` (`keyPassword`) |
+| `RELEASE_CERT_SHA256` | (Opcional pero muy recomendado) Huella SHA-256 del certificado nuevo, en mayúsculas y sin `:` |
 
-> **Seguridad:** Verifica que `my-upload-key.jks` NO esté en el repositorio. El archivo `.gitignore` ya bloquea `*.jks`, `*.keystore` y `app/src/main/assets/pyodide/`. Si alguna vez estuvo en Git, ejecútalo en tu repo local:
-> ```bash
-> git rm --cached my-upload-key.jks
-> git commit -m "chore: remove keystore from version control"
-> ```
+### Comportamiento del workflow `.github/workflows/android-release.yml`
+
+- **Con los 3 Secrets de firma configurados:** decodifica el keystore en `$RUNNER_TEMP/otter-release-key.jks` y firma con él todos los APKs/AABs.
+- **Si `RELEASE_CERT_SHA256` está configurado:** verifica con `apksigner verify --print-certs` que la huella del APK firmado coincide exactamente; si no coincide, el job **falla y no publica nada**.
+- **Si faltan los Secrets de firma:** el workflow genera un keystore temporal con contraseña aleatoria para poder compilar y publicar, y muestra un aviso. Cada ejecución produce una firma distinta, así que para actualizar sin desinstalar hay que configurar los Secrets.
+
+> **Seguridad:** nunca subas `*.jks`, `*.keystore` ni contraseñas al repositorio. `.gitignore` ya bloquea `*.jks`, `*.keystore`, `.env`, `*.apk` y `*.aab`. El workflow no contiene contraseñas ni huellas hardcodeadas.
 
 ---
 
-## 4. Cómo Lanzar la Release `v1.0.2-beta`
+## 4. Cómo Lanzar la Release `v1.0.3-beta`
 
 ### Opción A — Por Tag Git (recomendada)
 ```bash
 git add .
-git commit -m "release: v1.0.2-beta (Pyodide real, CodeBundler, anti-bucles y RAM dinámica)"
+git commit -m "release: v1.0.3-beta"
 git push origin main
-git tag v1.0.2-beta
-git push origin v1.0.2-beta
-# (o: git push --tags)
+git tag v1.0.3-beta
+git push origin v1.0.3-beta
 ```
 
 ### Opción B — Manual desde GitHub Actions
 1. Ve a la pestaña **Actions** de tu repositorio.
-2. Selecciona **Build & Publish Otter Local LLM Release (v1.0.2-beta)**.
-3. Pulsa **Run workflow**, escribe `v1.0.2-beta` en `tag_name` y ejecuta.
+2. Selecciona **Build & Publish Otter Local LLM Release (v1.0.3-beta)**.
+3. Pulsa **Run workflow**, escribe `v1.0.3-beta` en `tag_name` y ejecuta.
 
 > **Nota sobre pushes a `main`/`master`:** Hacer push normal a `main` solo compila, ejecuta pruebas unitarias y sube el APK/AAB como *Artifact* (sin crear releases duplicadas). Solo los tags `v*` o `workflow_dispatch` publican en **GitHub Releases**.
 
@@ -77,9 +93,9 @@ git push origin v1.0.2-beta
 
 ## 5. Artefactos Generados
 
-Cada release adjunta exactamente dos archivos limpios (con Pyodide v0.27.7 offline ya empaquetado en `assets/pyodide/`):
-- `Otter-Local-LLM-v1.0.2-beta-release.apk`
-- `Otter-Local-LLM-v1.0.2-beta-release.aab`
+Cada release adjunta (nombrados con el tag):
+- `Otter-Local-LLM-<TAG>-release.apk`
+- `Otter-Local-LLM-<TAG>-release.aab`
 
 ---
 
@@ -87,17 +103,14 @@ Cada release adjunta exactamente dos archivos limpios (con Pyodide v0.27.7 offli
 
 ### En PC (Android SDK `apksigner`):
 ```bash
-apksigner verify --print-certs Otter-Local-LLM-v1.0.2-beta-release.apk
+apksigner verify --print-certs Otter-Local-LLM-v1.0.3-beta-release.apk
 ```
-Comprueba que `Signer #1 certificate SHA-256 digest` sea:
-```text
-e97f2a39161e05c7bb0b1f65d66aa95d093cad9c2992c2ae689f31ceac617e82
-```
+Comprueba que `Signer #1 certificate SHA-256 digest` coincida con el secret `RELEASE_CERT_SHA256` configurado (o, si aún no hay Secrets de firma, con la huella del certificado temporal que muestre el log del workflow).
 
 ### En PC (JDK `keytool` como alternativa):
 ```bash
-keytool -printcert -jarfile Otter-Local-LLM-v1.0.2-beta-release.apk
+keytool -printcert -jarfile Otter-Local-LLM-v1.0.3-beta-release.apk
 ```
 
 ### En Teléfono Android:
-Puedes inspeccionar el APK descargado con herramientas como **AppVerifier** o **MT Manager** (propiedades de firma → SHA-256) y confirmar que coincide con `E9:7F:2A:39:...61:7E:82`.
+Puedes inspeccionar el APK descargado con herramientas como **AppVerifier** o **MT Manager** (propiedades de firma → SHA-256) y confirmar que coincide con la huella esperada.
