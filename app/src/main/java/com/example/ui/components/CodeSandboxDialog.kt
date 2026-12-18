@@ -22,6 +22,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Html
 import androidx.compose.material.icons.filled.Image
@@ -53,17 +54,21 @@ import coil.compose.AsyncImage
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.io.IOException
 import java.net.URLEncoder
 
 const val PYODIDE_VERSION = "0.27.7"
+const val PHP_WASM_VERSION = "0.2.0"
 private const val PYODIDE_LOCAL_BASE_URL = "https://appassets.androidplatform.net/assets/pyodide/"
 private const val PYODIDE_CDN_BASE_URL = "https://cdn.jsdelivr.net/pyodide/v$PYODIDE_VERSION/full/"
+private const val PHP_WASM_LOCAL_BASE_URL = "https://appassets.androidplatform.net/assets/phpwasm/"
 private const val SANDBOX_TIMEOUT_MS = 20_000L
 
 enum class SandboxEngineMode(val label: String) {
     HTML_PREVIEW("Vista HTML5 en Vivo"),
     PYTHON_CONSOLE("Python real (Pyodide)"),
-    JS_CONSOLE("Consola JavaScript")
+    JS_CONSOLE("Consola JavaScript"),
+    PHP_CONSOLE("PHP real (php-wasm)")
 }
 
 private data class JsPromptDialogRequest(
@@ -157,16 +162,40 @@ fun isJsCodeFormat(language: String, code: String): Boolean {
 }
 
 /**
- * Habilita el botón Play cuando el bloque corresponde a HTML, Python (.py) o JavaScript.
+ * Detecta bloques PHP (php, .php, phtml) o código con etiquetas `<?php` / `<?=`.
+ */
+fun isPhpCodeFormat(language: String, code: String): Boolean {
+    val lang = language.lowercase().trim()
+    val normalizedLang = lang.removePrefix(".")
+    val trimmed = code.trim()
+    if (trimmed.isEmpty()) return false
+
+    if (normalizedLang in setOf("php", "phtml", "php3", "php4", "php5", "phps") ||
+        lang.endsWith(".php") || lang.endsWith(".phtml")
+    ) {
+        return true
+    }
+
+    if (normalizedLang.isEmpty() || normalizedLang == "code") {
+        return trimmed.contains("<?php", ignoreCase = true) || trimmed.contains("<?=")
+    }
+
+    return false
+}
+
+/**
+ * Habilita el botón Play cuando el bloque corresponde a HTML, Python (.py), JavaScript o PHP.
  */
 fun isExecutableCodeLanguage(language: String, code: String): Boolean {
     return isHtmlCodeFormat(language, code) ||
         isPythonCodeFormat(language, code) ||
-        isJsCodeFormat(language, code)
+        isJsCodeFormat(language, code) ||
+        isPhpCodeFormat(language, code)
 }
 
 fun detectSandboxMode(language: String, code: String): SandboxEngineMode {
     return when {
+        isPhpCodeFormat(language, code) -> SandboxEngineMode.PHP_CONSOLE
         isHtmlCodeFormat(language, code) -> SandboxEngineMode.HTML_PREVIEW
         isPythonCodeFormat(language, code) -> SandboxEngineMode.PYTHON_CONSOLE
         isJsCodeFormat(language, code) -> SandboxEngineMode.JS_CONSOLE
@@ -180,6 +209,47 @@ private fun hasLocalPyodideAssets(context: Context): Boolean {
         files.contains("pyodide.js") && files.contains("pyodide.asm.wasm")
     } catch (_: Exception) {
         false
+    }
+}
+
+private fun hasLocalPhpWasmAssets(context: Context): Boolean {
+    return try {
+        val files = context.assets.list("phpwasm")?.toSet().orEmpty()
+        files.contains("PhpWeb.mjs") &&
+            files.contains("php8.4-web.mjs") &&
+            files.any { it.endsWith(".wasm") }
+    } catch (_: Exception) {
+        false
+    }
+}
+
+/**
+ * Sirve assets locales garantizando MIME types correctos para módulos ESM (`.mjs`)
+ * y WebAssembly (`.wasm`), que Android no siempre reconoce por extensión.
+ */
+private class SandboxAssetsPathHandler(
+    private val context: Context
+) : WebViewAssetLoader.PathHandler {
+    private val defaultHandler = WebViewAssetLoader.AssetsPathHandler(context)
+
+    override fun handle(path: String): WebResourceResponse? {
+        if (!path.startsWith("phpwasm/")) {
+            return defaultHandler.handle(path)
+        }
+        val extension = path.substringAfterLast('.', "").lowercase()
+        val (mimeType, encoding) = when (extension) {
+            "mjs", "js" -> "text/javascript" to "UTF-8"
+            "wasm" -> "application/wasm" to null
+            "json" -> "application/json" to "UTF-8"
+            "html" -> "text/html" to "UTF-8"
+            "css" -> "text/css" to "UTF-8"
+            else -> "application/octet-stream" to null
+        }
+        return try {
+            WebResourceResponse(mimeType, encoding, context.assets.open(path))
+        } catch (_: IOException) {
+            null
+        }
     }
 }
 
@@ -218,6 +288,7 @@ private class SandboxJsBridge(
  * Visor interactivo seguro:
  * - HTML5 + CSS + JS autocontenido en WebView
  * - Python real (CPython WebAssembly) mediante Pyodide servido con WebViewAssetLoader (offline) o CDN fallback
+ * - PHP real (php-wasm de seanmorris) servido 100% offline desde `assets/phpwasm` (sin SharedArrayBuffer)
  * - JavaScript puro con captura de consola
  * Incluye límite de ejecución de 20s, botón "Detener" que destruye y recrea el WebView, y diálogo para `input()`.
  */
@@ -234,6 +305,7 @@ fun CodeSandboxDialog(
         detectSandboxMode(initialLanguage, initialCode)
     }
     val localPyodideReady = remember(context) { hasLocalPyodideAssets(context) }
+    val localPhpWasmReady = remember(context) { hasLocalPhpWasmAssets(context) }
 
     var consoleLogs by remember { mutableStateOf(listOf<String>()) }
     var lastExecTimeMs by remember { mutableStateOf<Long?>(null) }
@@ -243,6 +315,9 @@ fun CodeSandboxDialog(
                 SandboxEngineMode.PYTHON_CONSOLE ->
                     if (localPyodideReady) "Cargando CPython WebAssembly local (offline)..."
                     else "Cargando Pyodide v$PYODIDE_VERSION desde CDN..."
+                SandboxEngineMode.PHP_CONSOLE ->
+                    if (localPhpWasmReady) "Cargando PHP 8.4 WebAssembly local (offline)..."
+                    else "Runtime PHP no encontrado en assets..."
                 SandboxEngineMode.JS_CONSOLE -> "Ejecutando JavaScript..."
                 SandboxEngineMode.HTML_PREVIEW -> "Renderizando HTML5..."
             }
@@ -385,11 +460,13 @@ fun CodeSandboxDialog(
                             SandboxEngineMode.HTML_PREVIEW -> Icons.Default.Html
                             SandboxEngineMode.PYTHON_CONSOLE -> Icons.Default.Terminal
                             SandboxEngineMode.JS_CONSOLE -> Icons.Default.Javascript
+                            SandboxEngineMode.PHP_CONSOLE -> Icons.Default.Code
                         }
                         val headerTint = when (mode) {
                             SandboxEngineMode.HTML_PREVIEW -> Color(0xFF7AA2F7)
                             SandboxEngineMode.PYTHON_CONSOLE -> Color(0xFF9ECE6A)
                             SandboxEngineMode.JS_CONSOLE -> Color(0xFFE0AF68)
+                            SandboxEngineMode.PHP_CONSOLE -> Color(0xFFBB9AF7)
                         }
                         Icon(
                             imageVector = headerIcon,
@@ -415,6 +492,9 @@ fun CodeSandboxDialog(
                                         SandboxEngineMode.PYTHON_CONSOLE ->
                                             if (localPyodideReady) "Offline WASM • ${extraFiles.size + 1} archivo(s)"
                                             else "CDN v$PYODIDE_VERSION"
+                                        SandboxEngineMode.PHP_CONSOLE ->
+                                            if (localPhpWasmReady) "Offline WASM • php-wasm v$PHP_WASM_VERSION"
+                                            else "Assets offline faltantes"
                                         else -> "Lenguaje: ${initialLanguage.uppercase()}"
                                     },
                                     style = MaterialTheme.typography.labelSmall,
@@ -482,6 +562,7 @@ fun CodeSandboxDialog(
                                         statusText = when (mode) {
                                             SandboxEngineMode.PYTHON_CONSOLE -> "Ejecutando en Python real (Pyodide)..."
                                             SandboxEngineMode.JS_CONSOLE -> "Ejecutando JavaScript..."
+                                            SandboxEngineMode.PHP_CONSOLE -> "Ejecutando en PHP real (php-wasm)..."
                                             SandboxEngineMode.HTML_PREVIEW -> "Recargando HTML5..."
                                         }
                                         runTrigger++
@@ -546,7 +627,7 @@ fun CodeSandboxDialog(
                             },
                             factory = { ctx ->
                                 val assetLoader = WebViewAssetLoader.Builder()
-                                    .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(ctx))
+                                    .addPathHandler("/assets/", SandboxAssetsPathHandler(ctx))
                                     .build()
 
                                 WebView(ctx).apply {
@@ -631,6 +712,7 @@ fun CodeSandboxDialog(
                                             useLocalAssets = localPyodideReady
                                         )
                                         SandboxEngineMode.JS_CONSOLE -> buildJsConsoleDocument(initialCode)
+                                        SandboxEngineMode.PHP_CONSOLE -> buildPhpRunnerDocument(initialCode)
                                     }
                                     // Base URL de appassets permite cargar assets locales con MIME application/wasm
                                     webView.loadDataWithBaseURL(
@@ -1143,6 +1225,116 @@ private fun buildPyodideRunnerDocument(
                 }
 
                 runRealPython();
+            })();
+        </script>
+        </body>
+        </html>
+    """.trimIndent()
+}
+
+/**
+ * Ejecuta PHP real compilado a WebAssembly mediante php-wasm (seanmorris).
+ * Todo el runtime (módulos ESM y binario .wasm) se sirve 100% offline desde
+ * `app/src/main/assets/phpwasm/` a través de `WebViewAssetLoader`
+ * (`https://appassets.androidplatform.net/assets/phpwasm/`); no se usa CDN.
+ * Si los assets faltan o el WebView no soporta WebAssembly, muestra un error claro
+ * en la consola sin cerrar la app.
+ */
+private fun buildPhpRunnerDocument(phpCode: String): String {
+    val escapedPhp = JSONObject.quote(phpCode)
+    return """
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <meta charset="utf-8">
+        </head>
+        <body>
+        <script type="module">
+            (function() {
+                const PHP_SOURCE = $escapedPhp;
+                const PHP_BASE_URL = ${JSONObject.quote(PHP_WASM_LOCAL_BASE_URL)};
+
+                function emitLog(line) {
+                    if (window.AndroidSandbox) window.AndroidSandbox.postLog(String(line));
+                }
+                function emitError(line) {
+                    if (window.AndroidSandbox) window.AndroidSandbox.postError(String(line));
+                }
+                function emitStatus(st) {
+                    if (window.AndroidSandbox) window.AndroidSandbox.postStatus(String(st));
+                }
+                function emitDone(ms) {
+                    if (window.AndroidSandbox) window.AndroidSandbox.postDone(ms);
+                }
+
+                const ERROR_LINE = /^(Fatal error|Parse error|Warning|Notice|Deprecated|Uncaught|Stack trace|#\d+ |\s+thrown in)/;
+
+                function emitMultiline(text, forceError) {
+                    String(text).split('\n').forEach(function(line) {
+                        if (!line) return;
+                        if (forceError || ERROR_LINE.test(line)) emitError(line);
+                        else emitLog(line);
+                    });
+                }
+
+                async function runRealPhp() {
+                    const tStart = performance.now();
+                    try {
+                        emitStatus('Cargando php-wasm v$PHP_WASM_VERSION offline...');
+                        const module = await import(PHP_BASE_URL + 'PhpWeb.mjs');
+                        const PhpWeb = module.PhpWeb;
+                        if (typeof PhpWeb !== 'function') {
+                            throw new Error('PhpWeb no está disponible tras cargar PhpWeb.mjs');
+                        }
+
+                        emitStatus('Inicializando PHP 8.4 WebAssembly...');
+                        const php = new PhpWeb({
+                            print: function(text) { emitMultiline(text, false); },
+                            printErr: function(text) { emitMultiline(text, true); }
+                        });
+
+                        php.onoutput = function(event) {
+                            const detail = event && event.detail ? event.detail[0] : '';
+                            emitMultiline(detail, false);
+                        };
+                        php.onerror = function(event) {
+                            const detail = event && event.detail ? event.detail[0] : '';
+                            emitMultiline(detail, true);
+                        };
+
+                        // Igual que php-cli: si el snippet no trae etiquetas PHP, se ejecuta como script PHP.
+                        const source = PHP_SOURCE.indexOf('<?') === -1
+                            ? '<?php\n' + PHP_SOURCE
+                            : PHP_SOURCE;
+
+                        emitStatus('Ejecutando script PHP...');
+                        const tExec = performance.now();
+                        const exitCode = await php.run(source);
+                        const elapsed = Math.max(1, Math.round(performance.now() - tExec));
+                        if (typeof exitCode === 'number' && exitCode !== 0) {
+                            emitLog('[Aviso] PHP terminó con código de salida ' + exitCode);
+                        }
+                        emitDone(elapsed);
+                    } catch (err) {
+                        const msg = err && err.message ? err.message : String(err);
+                        if (msg.indexOf('Failed to fetch') !== -1 ||
+                            msg.indexOf('404') !== -1 ||
+                            msg.indexOf('WebAssembly') !== -1 ||
+                            msg.indexOf('wasm') !== -1) {
+                            emitError('No se pudo cargar el runtime PHP (php-wasm). ' +
+                                'Verifica que app/src/main/assets/phpwasm/ contiene PhpWeb.mjs, php8.4-web.mjs y el binario .wasm.');
+                        }
+                        emitError(msg);
+                        if (err && err.stack) {
+                            String(err.stack).split('\n').slice(1, 5).forEach(function(line) {
+                                if (line.trim()) emitError(line.trim());
+                            });
+                        }
+                        emitDone(Math.max(1, Math.round(performance.now() - tStart)));
+                    }
+                }
+
+                runRealPhp();
             })();
         </script>
         </body>

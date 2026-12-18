@@ -96,6 +96,10 @@ fun EdgeLLMStudioApp(viewModel: EdgeAIViewModel) {
     val models by viewModel.modelsUiState.collectAsStateWithLifecycle()
     val loadedModelId by viewModel.loadedModelId.collectAsStateWithLifecycle()
     val storageLocation by viewModel.storageLocation.collectAsStateWithLifecycle()
+    val weightLoadMode by viewModel.weightLoadMode.collectAsStateWithLifecycle()
+    val gpuAcceleration by viewModel.gpuAcceleration.collectAsStateWithLifecycle()
+    val threadCount by viewModel.threadCount.collectAsStateWithLifecycle()
+    val gpuLayerPercent by viewModel.gpuLayerPercent.collectAsStateWithLifecycle()
     val activeStoragePath by viewModel.activeStoragePath.collectAsStateWithLifecycle()
     val discoveredLocalFiles by viewModel.discoveredLocalFiles.collectAsStateWithLifecycle()
     val hfSearchState by viewModel.hfSearchState.collectAsStateWithLifecycle()
@@ -320,6 +324,17 @@ fun EdgeLLMStudioApp(viewModel: EdgeAIViewModel) {
                         RamMonitorScreen(
                             memorySnapshot = memorySnapshot,
                             loadedModel = loadedModelInfo,
+                            weightLoadMode = weightLoadMode,
+                            onSelectWeightLoadMode = viewModel::setWeightLoadMode,
+                            gpuAcceleration = gpuAcceleration,
+                            onToggleGpuAcceleration = viewModel::setGpuAcceleration,
+                            gpuLayerPercent = gpuLayerPercent,
+                            onGpuLayerPercentChange = viewModel::setGpuLayerPercent,
+                            threadCount = threadCount,
+                            availableCores = viewModel.availableCores,
+                            onThreadCountChange = viewModel::setThreadCount,
+                            onReleaseWeights = viewModel::releaseWeightsFromRam,
+                            onPrefetchWeights = viewModel::prefetchWeightsToRam,
                             onUnloadModel = { viewModel.unloadModelFromRam() },
                             onForceGc = {
                                 System.gc()

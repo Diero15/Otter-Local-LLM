@@ -142,6 +142,34 @@ enum class StorageLocationOption(val label: String, val description: String) {
     )
 }
 
+/**
+ * Modo de carga de los pesos GGUF en el motor nativo llama.cpp:
+ *
+ * - [STORAGE]: `use_mmap=true` + `use_mlock=false`. El archivo GGUF queda mapeado y el kernel
+ *   trae las páginas que se usan en cada token y puede descartar las frías. Es la base del
+ *   "streaming de expertos": en modelos MoE solo se leen del almacenamiento los expertos
+ *   activos, así que el modelo puede pesar más que la RAM libre.
+ * - [FULL_RAM]: `use_mmap=false` + `use_mlock=true`. Copia todo el modelo a RAM anónima y la
+ *   fija con mlock. Más rápido si el modelo cabe con holgura, pero falla / dispara OOM si no.
+ */
+enum class WeightLoadMode(val label: String, val shortLabel: String, val description: String) {
+    STORAGE(
+        label = "Almacenamiento (mmap)",
+        shortLabel = "mmap",
+        description = "Los pesos viven en el archivo GGUF y se leen bajo demanda desde el almacenamiento. " +
+            "Permite cargar modelos más grandes que la RAM libre y es ideal para modelos MoE, " +
+            "porque solo se traen los expertos que cada token necesita. Más lento en modelos densos grandes."
+    ),
+    FULL_RAM(
+        label = "RAM completa (mlock)",
+        shortLabel = "mlock",
+        description = "Copia todo el modelo a RAM (sin mmap) y solicita fijarlo con mlock; Android puede " +
+            "limitar el bloqueo, pero los pesos quedan en memoria anónima. Genera la respuesta más rápida, " +
+            "pero solo si el modelo cabe con holgura en la memoria libre; si no cabe, Android puede " +
+            "cerrar la app por OOM."
+    )
+}
+
 data class LocalDiscoveredFile(
     val name: String,
     val absolutePath: String,
@@ -267,7 +295,18 @@ data class MemorySnapshot(
     val estimatedKvCacheMb: Long = 0L,
     val estimatedSafetyMarginMb: Long = 0L,
     val useMmapEnabled: Boolean = true,
-    val hasSavedSessionCache: Boolean = false
+    val hasSavedSessionCache: Boolean = false,
+    val isMoeModel: Boolean = false,
+    val expertCount: Int = 0,
+    val expertUsedCount: Int = 0,
+    val trainedContextLength: Int = 0,
+    val modelResidentMb: Long = 0L,
+    val modelStorageBackedMb: Long = 0L,
+    val modelInRamRatio: Float = 0f,
+    val gpuBackendAvailable: Boolean = false,
+    val gpuDevices: String = "",
+    val modelLayerCount: Int = 0,
+    val backendInfo: String = ""
 ) {
     val usedDeviceRamMb: Long
         get() = (totalDeviceRamMb - availableDeviceRamMb).coerceAtLeast(0L)
@@ -405,6 +444,51 @@ object EdgeModelCatalog {
             description = "Versión GGUF pública de Gemma 2 2B (~1.7 GB). Enfocado en redacción creativa, ensayos, análisis de texto y conversación.",
             promptFormat = PromptTemplateFormat.GEMMA,
             capability = ModelCapabilityType.TEXT_ONLY
+        ),
+        EdgeModelSpec(
+            id = "moe_granite_3_1_3b_a800m_q4_k_m",
+            name = "Granite 3.1 3B-A800M Instruct MoE (Q4_K_M)",
+            provider = "IBM / Bartowski",
+            family = "Granite 3.1 • GGUF MoE",
+            quantization = "Q4_K_M",
+            accelerator = "llama.cpp JNI (CPU + mmap)",
+            fileName = "granite-3.1-3b-a800m-instruct-Q4_K_M.gguf",
+            downloadUrl = "https://huggingface.co/bartowski/granite-3.1-3b-a800m-instruct-GGUF/resolve/main/granite-3.1-3b-a800m-instruct-Q4_K_M.gguf",
+            estimatedSizeMb = 1924,
+            minRamMb = 1800,
+            description = "Modelo MoE ligero (~1.9 GB): 40 expertos totales y 8 activos por token (~800 M parámetros activos de 3,3 B). Apto para streaming de expertos desde almacenamiento con mmap, con el mejor equilibrio RAM/calidad para chat y código en gama media.",
+            promptFormat = inferPromptFormat("granite-3.1-3b-a800m-instruct"),
+            capability = ModelCapabilityType.TEXT_AND_CODE
+        ),
+        EdgeModelSpec(
+            id = "moe_olmoe_1b_7b_0924_instruct_q4_k_m",
+            name = "OLMoE 1B-7B 0924 Instruct MoE (Q4_K_M)",
+            provider = "AllenAI",
+            family = "OLMoE • GGUF MoE",
+            quantization = "Q4_K_M",
+            accelerator = "llama.cpp JNI (CPU + mmap)",
+            fileName = "olmoe-1b-7b-0924-instruct-q4_k_m.gguf",
+            downloadUrl = "https://huggingface.co/allenai/OLMoE-1B-7B-0924-Instruct-GGUF/resolve/main/olmoe-1b-7b-0924-instruct-q4_k_m.gguf",
+            estimatedSizeMb = 4018,
+            minRamMb = 2600,
+            description = "Modelo MoE (~4 GB): 64 expertos totales y 8 activos por token (~1,3 B parámetros activos de 6,9 B). Excelente para streaming de expertos desde almacenamiento con mmap en teléfonos de 6-8 GB, con más calidad que los densos de su tamaño.",
+            promptFormat = inferPromptFormat("olmoe-1b-7b-0924-instruct"),
+            capability = ModelCapabilityType.TEXT_AND_CODE
+        ),
+        EdgeModelSpec(
+            id = "moe_deepseek_v2_lite_chat_q4_k_m",
+            name = "DeepSeek V2 Lite Chat MoE (Q4_K_M)",
+            provider = "DeepSeek / mradermacher",
+            family = "DeepSeek V2 Lite • GGUF MoE",
+            quantization = "Q4_K_M",
+            accelerator = "llama.cpp JNI (CPU + mmap)",
+            fileName = "DeepSeek-V2-Lite-Chat.Q4_K_M.gguf",
+            downloadUrl = "https://huggingface.co/mradermacher/DeepSeek-V2-Lite-Chat-GGUF/resolve/main/DeepSeek-V2-Lite-Chat.Q4_K_M.gguf",
+            estimatedSizeMb = 9884,
+            minRamMb = 4200,
+            description = "Modelo MoE de gama alta (~9.9 GB): 64 expertos enrutados + 2 compartidos y 6 activos por token (2,4 B parámetros activos de 15,7 B). Apto para streaming de expertos desde almacenamiento con mmap; recomendado para teléfonos con ≥12 GB de RAM y almacenamiento rápido.",
+            promptFormat = inferPromptFormat("deepseek-v2-lite-chat"),
+            capability = ModelCapabilityType.TEXT_AND_CODE
         )
     )
 
@@ -630,6 +714,7 @@ object EdgeModelCatalog {
     private const val CODE_INDENTATION_RULE =
         "\n\nCuando escribas una página web, entrega UN SOLO bloque ```html con el documento COMPLETO (<!DOCTYPE html>, <style> y <script> dentro). Nunca separes CSS o JS en otros bloques.\n" +
         "Cuando escribas Python, entrega UN SOLO bloque ```python completo y ejecutable, que imprima el resultado con print().\n" +
+        "Entrega todo el código en UN solo mensaje: no lo dividas en varios bloques ni en varios mensajes.\n" +
         "No expliques antes del código. Cierra siempre el bloque con ```."
 
     /**
@@ -662,8 +747,31 @@ object EdgeModelCatalog {
     }
 
     /**
+     * System prompt mínimo para modelos pequeños (≤2B): una sola instrucción corta
+     * evita que repitan el prompt largo o se pierdan entre reglas contradictorias.
+     */
+    fun compactSystemPromptForSmallModel(wantsCode: Boolean): String = buildString {
+        append("Eres un asistente útil. Responde en español, breve y claro. No repitas la pregunta ni estas instrucciones.")
+        if (wantsCode) {
+            append(" Si escribes código, entrega UN solo bloque ```lenguaje completo y cerrado en este mismo mensaje; no lo partas en varios.")
+        }
+    }
+
+    private fun userMessageWantsCode(message: String): Boolean {
+        val lower = message.lowercase()
+        return listOf(
+            "código", "codigo", "code", "html", "python", "script", "función", "funcion",
+            "clase", "programa", "sql", "javascript", "kotlin", "java", "css", "compilar",
+            "calculadora", "página", "pagina", "web", "formulario", "juego", "app"
+        ).any { lower.contains(it) }
+    }
+
+    /**
      * Construye el prompt contextual aplicando el template correcto por familia de modelo
      * y recortando el historial con una ventana deslizante + resumen compacto para no exceder `maxContextTokens`.
+     *
+     * Para modelos pequeños (`isSmallModel = true`) se usa un system prompt mínimo y se omite
+     * el resumen de historial: los modelos de <2B se confunden con prompts largos y tienden a repetirlos.
      */
     fun buildContextualPrompt(
         format: PromptTemplateFormat,
@@ -671,22 +779,28 @@ object EdgeModelCatalog {
         contextHistory: List<ChatMessageEntity>,
         currentUserMessage: String,
         maxContextMessages: Int = 6,
-        maxContextTokens: Int = 2048
+        maxContextTokens: Int = 2048,
+        isSmallModel: Boolean = false
     ): String {
         val validHistory = contextHistory.filter {
             it.content.isNotBlank() && !it.content.startsWith("¡Hola!")
         }
 
-        val effectiveSystemPrompt = if (systemPrompt.contains("UN SOLO bloque ```html")) {
-            systemPrompt.trim()
-        } else {
-            (systemPrompt.trim() + CODE_INDENTATION_RULE).trim()
+        val wantsCode = userMessageWantsCode(currentUserMessage)
+
+        val effectiveSystemPrompt = when {
+            isSmallModel -> compactSystemPromptForSmallModel(wantsCode)
+            systemPrompt.contains("UN SOLO bloque ```html") -> systemPrompt.trim()
+            else -> (systemPrompt.trim() + CODE_INDENTATION_RULE).trim()
         }
 
-        // Presupuesto aproximado en caracteres (~3.5 chars/token, dejando ~40% libre para la respuesta)
-        val totalPromptBudgetChars = ((maxContextTokens * 0.60f) * 3.5f).toInt().coerceAtLeast(900)
-        val reservedChars = effectiveSystemPrompt.length + currentUserMessage.length + 220
-        val historyBudgetChars = (totalPromptBudgetChars - reservedChars).coerceAtLeast(240)
+        // Presupuesto aproximado en caracteres (~3.5 chars/token, dejando ~30% libre para la respuesta)
+        val totalPromptBudgetChars = ((maxContextTokens * 0.70f) * 3.5f).toInt().coerceAtLeast(600)
+        val systemBudgetChars = (totalPromptBudgetChars * 0.45f).toInt().coerceAtLeast(160)
+        val cappedSystemPrompt = effectiveSystemPrompt.take(systemBudgetChars).trim()
+
+        val reservedChars = cappedSystemPrompt.length + currentUserMessage.length + 160
+        val historyBudgetChars = (totalPromptBudgetChars - reservedChars).coerceAtLeast(0)
 
         val candidateWindow = validHistory.takeLast(maxContextMessages)
         val selectedHistory = mutableListOf<ChatMessageEntity>()
@@ -694,23 +808,24 @@ object EdgeModelCatalog {
         for (msg in candidateWindow.asReversed()) {
             val trimmedContent = msg.content.trim().take(900)
             val cost = trimmedContent.length + 32
-            if (selectedHistory.isNotEmpty() && usedChars + cost > historyBudgetChars) {
+            if (usedChars + cost > historyBudgetChars) {
                 break
             }
             selectedHistory.add(0, msg.copy(content = trimmedContent))
             usedChars += cost
         }
 
-        // Resumen compacto de turnos antiguos omitidos para mantener continuidad sin llenar la caché KV
+        // Resumen compacto de turnos antiguos omitidos para mantener continuidad sin llenar la caché KV.
+        // En modelos pequeños se omite: suelen confundirse con texto ajeno al diálogo.
         val omittedCount = (validHistory.size - selectedHistory.size).coerceAtLeast(0)
-        val omittedSummary = if (omittedCount > 0) {
+        val omittedSummary = if (!isSmallModel && omittedCount > 0 && historyBudgetChars > 0) {
             val omittedTopics = validHistory.take(omittedCount)
                 .filter { it.isUser }
                 .takeLast(3)
-                .map { it.content.replace("\n", " ").trim().take(70) }
+                .map { it.content.replace("\n", " ").trim().take(60) }
                 .filter { it.isNotBlank() }
             if (omittedTopics.isNotEmpty()) {
-                "\n[Resumen breve de $omittedCount mensajes previos omitidos: ${omittedTopics.joinToString(" | ")}]"
+                ("\n[Resumen de $omittedCount mensajes previos: ${omittedTopics.joinToString(" | ")}]").take(180)
             } else {
                 ""
             }
@@ -718,7 +833,7 @@ object EdgeModelCatalog {
             ""
         }
 
-        val finalSystem = (effectiveSystemPrompt + omittedSummary).trim()
+        val finalSystem = (cappedSystemPrompt + omittedSummary).trim()
 
         return when (format) {
             PromptTemplateFormat.CHATML -> buildString {

@@ -16,10 +16,15 @@ android {
     applicationId = "com.diero777.otterlocalllm"
     minSdk = 24
     targetSdk = 36
-    versionCode = 4
-    versionName = "1.0.2-beta"
+    versionCode = 5
+    versionName = "1.0.3-beta"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    // Motor nativo propio (llama.cpp + Vulkan): solo arm64 en esta etapa.
+    ndk {
+      abiFilters += listOf("arm64-v8a")
+    }
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -130,9 +135,8 @@ dependencies {
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
-  // 👇 MediaPipe LLM Inference API (Edge AI) + Native llama.cpp GGUF Engine 👇
+  // 👇 MediaPipe LLM Inference API (Edge AI) + Native llama.cpp GGUF Engine (JNI propio con Vulkan) 👇
   implementation("com.google.mediapipe:tasks-genai:0.10.14")
-  implementation("io.github.ljcamargo:llamacpp-kotlin:0.4.0")
 
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)

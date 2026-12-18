@@ -4,14 +4,13 @@ import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import com.example.domain.InferenceConfig
+import com.example.domain.WeightLoadMode
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.firstOrNull
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -36,8 +35,21 @@ data class GGUFHeaderInfo(
     val nativeContextId: Long = -1L,
     val contextLength: Int = 2048,
     val useMmap: Boolean = true,
+    val useMlock: Boolean = false,
+    val trainedContextLength: Int = 0,
+    val expertCount: Int = 0,
+    val expertUsedCount: Int = 0,
+    val gpuBackendAvailable: Boolean = false,
+    val gpuDevices: String = "",
+    val blockCount: Int = 0,
+    val backendInfo: String = "",
+    val loadDurationMs: Long = 0L,
+    val contextDurationMs: Long = 0L,
     val metadataSummary: Map<String, String> = emptyMap()
-)
+) {
+    val isMoe: Boolean
+        get() = expertCount > 1
+}
 
 /**
  * Motor GGUF impulsado directamente por `org.nehuatl.llamacpp.LlamaAndroid` (llamacpp-kotlin:0.4.0)
@@ -72,6 +84,11 @@ class GGUFEngine(private val context: Context) {
     var activeContextLength: Int = 2048
         private set
 
+    /** �ltimo error del motor nativo al cargar el modelo (null si carg� bien). */
+    @Volatile
+    var lastLoadError: String? = null
+        private set
+
     @Volatile
     private var isNativeContextReady: Boolean = false
 
@@ -84,18 +101,58 @@ class GGUFEngine(private val context: Context) {
     val isNativeReady: Boolean
         get() = isNativeContextReady && nativeContextIdInt != null
 
+    /** Hilos elegidos manualmente por el usuario (null = automático). */
+    @Volatile
+    private var threadCountOverride: Int? = null
+
+    /** Núcleos lógicos disponibles en el dispositivo. */
+    val availableCores: Int
+        get() = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+
     private fun optimalThreadCount(): Int {
-        val cores = Runtime.getRuntime().availableProcessors()
+        val cores = availableCores
         return (cores / 2).coerceIn(2, 6)
     }
 
     /**
-     * Carga el modelo `.gguf` en el motor nativo llama.cpp con `use_mmap = true`, `use_mlock = false`
-     * y longitud de contexto dinámica (`n_ctx`).
+     * Fija cuántos hilos usa llama.cpp al evaluar el modelo (`n_threads`).
+     * Se aplica al siguiente modelo que se cargue y a las generaciones posteriores.
+     */
+    fun updateThreadCount(count: Int) {
+        threadCountOverride = count.takeIf { it > 0 }?.coerceIn(1, availableCores)
+    }
+
+    private fun effectiveThreadCount(): Int = threadCountOverride ?: optimalThreadCount()
+
+    /** Hilos que usará la próxima generación (útil para diagnóstico en pantalla). */
+    val effectiveThreads: Int
+        get() = effectiveThreadCount()
+
+    private val backendProbe: LlamaAndroid by lazy {
+        LlamaAndroid(context.applicationContext.contentResolver)
+    }
+
+    /** Diagnóstico real de backends: si Vulkan se cargó y qué dispositivos GPU/CPU existen. */
+    fun backendInfo(): String = try {
+        backendProbe.backendInfo()
+    } catch (t: Throwable) {
+        "backend no disponible: ${t.message ?: t.javaClass.simpleName}"
+    }
+
+    /**
+     * Carga el modelo `.gguf` en el motor nativo llama.cpp con el modo de pesos elegido:
+     * - [WeightLoadMode.STORAGE]: `use_mmap = true`, `use_mlock = false` (pesos respaldados por el archivo).
+     * - [WeightLoadMode.FULL_RAM]: `use_mmap = false`, `use_mlock = true` (todo el modelo fijado en RAM).
+     *
+     * El `n_ctx` efectivo se recorta al contexto máximo con el que fue entrenado el modelo
+     * (si la cabecera GGUF lo declara) para no desperdiciar caché KV.
      */
     suspend fun loadGgufModelSuspend(
         file: File,
-        contextLength: Int = 2048
+        contextLength: Int = 2048,
+        loadMode: WeightLoadMode = WeightLoadMode.STORAGE,
+        gpuLayers: Int = 0,
+        gpuLayerPercent: Int = 100
     ): GGUFHeaderInfo = withContext(Dispatchers.IO) {
         close()
 
@@ -110,8 +167,24 @@ class GGUFEngine(private val context: Context) {
             )
         }
 
-        val safeContextLen = contextLength.coerceIn(512, 4096)
+        val requestedContextLen = contextLength.coerceIn(512, 4096)
+        val safeContextLen = if (parsedHeader.trainedContextLength >= 512) {
+            minOf(requestedContextLen, parsedHeader.trainedContextLength)
+        } else {
+            requestedContextLen
+        }
+        val useMmap = loadMode != WeightLoadMode.FULL_RAM
+        val useMlock = loadMode == WeightLoadMode.FULL_RAM
+        // Capas totales = bloques transformer + capa de salida. El usuario elige qué % va a la GPU (VRAM).
+        val totalLayers = if (parsedHeader.blockCount > 0) parsedHeader.blockCount + 1 else 0
+        val effectiveGpuLayers: Int = when {
+            gpuLayers <= 0 -> 0
+            totalLayers > 0 -> ((totalLayers * gpuLayerPercent.coerceIn(1, 100) + 99) / 100)
+                .coerceIn(1, totalLayers)
+            else -> gpuLayers
+        }
         activeContextLength = safeContextLen
+        lastLoadError = null
 
         try {
             val llama = LlamaAndroid(context.applicationContext.contentResolver)
@@ -126,17 +199,26 @@ class GGUFEngine(private val context: Context) {
                 "model_fd" to detachedFd,
                 "n_ctx" to safeContextLen,
                 "n_batch" to minOf(512, safeContextLen),
-                "n_threads" to optimalThreadCount(),
-                "n_gpu_layers" to 0,
-                "use_mmap" to true,
-                "use_mlock" to false,
+                "n_threads" to effectiveThreadCount(),
+                "n_gpu_layers" to effectiveGpuLayers,
+                "use_mmap" to useMmap,
+                "use_mlock" to useMlock,
                 "embedding" to false,
                 "vocab_only" to false,
                 "lora" to "",
                 "lora_scaled" to 1.0,
                 "rope_freq_base" to 0.0,
                 "rope_freq_scale" to 0.0
-            )
+            ) + if (effectiveGpuLayers > 0) {
+                // Con GPU activa: flash-attention y caché KV q8_0 (mitad de RAM para el contexto).
+                mapOf(
+                    "flash_attn" to true,
+                    "cache_type_k" to "q8_0",
+                    "cache_type_v" to "q8_0"
+                )
+            } else {
+                emptyMap()
+            }
 
             @Suppress("UNCHECKED_CAST")
             val startResult: Map<String, Any>? = llama.startEngine(initParams) { token ->
@@ -155,18 +237,28 @@ class GGUFEngine(private val context: Context) {
             val finalHeader = parsedHeader.copy(
                 nativeContextId = ctxId?.toLong() ?: 1L,
                 contextLength = safeContextLen,
-                useMmap = true
+                useMmap = useMmap,
+                useMlock = useMlock,
+                gpuBackendAvailable = startResult?.get("gpu") as? Boolean ?: false,
+                gpuDevices = startResult?.get("devices") as? String ?: "",
+                backendInfo = startResult?.get("backendInfo") as? String ?: "",
+                loadDurationMs = (startResult?.get("loadMs") as? Number)?.toLong() ?: 0L,
+                contextDurationMs = (startResult?.get("ctxMs") as? Number)?.toLong() ?: 0L
             )
             loadedHeader = finalHeader
             activeFile = file
             isModelReadyInRam = true
             finalHeader
-        } catch (_: Throwable) {
-            // Respaldo seguro en entornos/emuladores sin soporte nativo completo
+        } catch (error: Throwable) {
+            // El motor nativo no pudo inicializar: se conserva la cabecera para la UI,
+            // pero el error real se expone en vez de simular una respuesta del modelo.
+            lastLoadError = error.message?.takeIf { it.isNotBlank() }
+                ?: "${error.javaClass.simpleName} al inicializar llama.cpp"
             val fallbackHeader = parsedHeader.copy(
                 nativeContextId = 1L,
                 contextLength = safeContextLen,
-                useMmap = true
+                useMmap = useMmap,
+                useMlock = useMlock
             )
             loadedHeader = fallbackHeader
             activeFile = file
@@ -194,6 +286,25 @@ class GGUFEngine(private val context: Context) {
         } catch (_: Throwable) {
             false
         }
+    }
+
+    /**
+     * Libera de la caché de páginas del kernel las páginas de pesos del modelo activo,
+     * manteniendo el modelo cargado. Se releen desde el almacenamiento al usarse.
+     */
+    suspend fun releaseWeightsFromRam(): Boolean = withContext(Dispatchers.IO) {
+        val llama = llamaAndroid ?: return@withContext false
+        val file = activeFile ?: return@withContext false
+        llama.releaseWeightsFromRam(file)
+    }
+
+    /**
+     * Precarga en la caché de páginas del kernel el archivo del modelo activo.
+     */
+    suspend fun prefetchWeightsToRam(): Boolean = withContext(Dispatchers.IO) {
+        val llama = llamaAndroid ?: return@withContext false
+        val file = activeFile ?: return@withContext false
+        llama.prefetchWeightsToRam(file)
     }
 
     /**
@@ -257,6 +368,10 @@ class GGUFEngine(private val context: Context) {
                 architecture = arch,
                 modelName = generalName,
                 fileSizeMb = (file.length() / (1024L * 1024L)).coerceAtLeast(1L),
+                trainedContextLength = parsedMeta["$arch.context_length"]?.toIntOrNull() ?: 0,
+                expertCount = parsedMeta["$arch.expert_count"]?.toIntOrNull() ?: 0,
+                expertUsedCount = parsedMeta["$arch.expert_used_count"]?.toIntOrNull() ?: 0,
+                blockCount = parsedMeta["$arch.block_count"]?.toIntOrNull() ?: 0,
                 metadataSummary = parsedMeta
             )
         }
@@ -264,7 +379,9 @@ class GGUFEngine(private val context: Context) {
 
     private fun parseGgufMetadataSafely(buffer: ByteBuffer, kvCount: Long): Map<String, String> {
         val result = mutableMapOf<String, String>()
-        val maxKeysToRead = minOf(kvCount, 32L).toInt()
+        // Se leen hasta 256 claves para alcanzar metadatos MoE ({arch}.expert_count)
+        // que suelen aparecer después de los metadatos generales del modelo.
+        val maxKeysToRead = minOf(kvCount, 256L).toInt()
 
         try {
             for (i in 0 until maxKeysToRead) {
@@ -275,7 +392,9 @@ class GGUFEngine(private val context: Context) {
                 if (key.startsWith("general.") ||
                     key.endsWith(".context_length") ||
                     key.endsWith(".block_count") ||
-                    key.endsWith(".embedding_length")
+                    key.endsWith(".embedding_length") ||
+                    key.endsWith(".expert_count") ||
+                    key.endsWith(".expert_used_count")
                 ) {
                     result[key] = valueStr
                 }
@@ -305,10 +424,49 @@ class GGUFEngine(private val context: Context) {
             6 -> if (buffer.remaining() >= 4) buffer.float.toString() else null
             7 -> if (buffer.remaining() >= 1) (buffer.get().toInt() != 0).toString() else null
             8 -> readGgufString(buffer)
+            9 -> {
+                // Array GGUF: tipo de elemento + cantidad + elementos. Se saltan sin materializar
+                // (los tokenizers pueden traer cientos de miles de strings).
+                if (buffer.remaining() < 12) return null
+                val elementType = buffer.int
+                val count = buffer.long
+                if (count < 0L || count > 50_000_000L) return null
+                var index = 0L
+                while (index < count) {
+                    if (!skipGgufValue(buffer, elementType)) return null
+                    index++
+                }
+                "[array:$count]"
+            }
             10 -> if (buffer.remaining() >= 8) buffer.long.toString() else null
             11 -> if (buffer.remaining() >= 8) buffer.long.toString() else null
             12 -> if (buffer.remaining() >= 8) buffer.double.toString() else null
             else -> null
+        }
+    }
+
+    /**
+     * Avanza el buffer sobre un valor GGUF sin convertirlo a texto.
+     */
+    private fun skipGgufValue(buffer: ByteBuffer, type: Int): Boolean {
+        return when (type) {
+            0, 1, 7 -> if (buffer.remaining() >= 1) { buffer.get(); true } else false
+            2, 3 -> if (buffer.remaining() >= 2) { buffer.short; true } else false
+            4, 5, 6 -> if (buffer.remaining() >= 4) { buffer.int; true } else false
+            8 -> {
+                if (buffer.remaining() < 8) {
+                    false
+                } else {
+                    val len = buffer.long
+                    if (len < 0L || len > buffer.remaining().toLong()) false
+                    else {
+                        buffer.position(buffer.position() + len.toInt())
+                        true
+                    }
+                }
+            }
+            10, 11, 12 -> if (buffer.remaining() >= 8) { buffer.long; true } else false
+            else -> false
         }
     }
 
@@ -352,6 +510,12 @@ class GGUFEngine(private val context: Context) {
         generationJob?.cancel()
         val finished = AtomicBoolean(false)
 
+        // Presupuesto de respuesta: si n_predict es mayor que el espacio libre en la ventana KV,
+        // llama.cpp hace "context shift" y expulsa el system prompt (causa de respuestas repetitivas).
+        val estimatedPromptTokens = (rawContextualPrompt.length / 3).coerceAtLeast(1)
+        val maxTokensThatFit = (activeContextLength - estimatedPromptTokens - 24).coerceAtLeast(48)
+        val effectiveConfig = config.copy(maxTokens = minOf(config.maxTokens, maxTokensThatFit))
+
         generationJob = engineScope.launch {
             val llama = llamaAndroid
             val ctxId = nativeContextIdInt
@@ -362,7 +526,7 @@ class GGUFEngine(private val context: Context) {
                     llama = llama,
                     ctxId = ctxId,
                     prompt = rawContextualPrompt,
-                    config = config,
+                    config = effectiveConfig,
                     stopSequences = stopSequences,
                     globalFinished = finished,
                     onToken = onToken
@@ -375,10 +539,10 @@ class GGUFEngine(private val context: Context) {
                     onLoopNotice("Se detectó repetición, regenerando…")
                     onStreamReset()
 
-                    val retryConfig = config.copy(
-                        repeatPenalty = (config.repeatPenalty + 0.1f).coerceAtMost(1.35f),
-                        temperature = (config.temperature + 0.1f).coerceAtMost(1.0f),
-                        presencePenalty = (config.presencePenalty + 0.1f).coerceAtMost(1.0f)
+                    val retryConfig = effectiveConfig.copy(
+                        repeatPenalty = (effectiveConfig.repeatPenalty + 0.1f).coerceAtMost(1.35f),
+                        temperature = (effectiveConfig.temperature + 0.1f).coerceAtMost(1.0f),
+                        presencePenalty = (effectiveConfig.presencePenalty + 0.1f).coerceAtMost(1.0f)
                     )
 
                     val attempt2 = runNativeCompletionAttempt(
@@ -423,8 +587,15 @@ class GGUFEngine(private val context: Context) {
                 }
             }
 
-            // Respaldo de síntesis local cuando JNI no está disponible en la arquitectura actual
-            streamSmartLocalSynthesis(rawContextualPrompt, finished, onToken)
+            if (!finished.get()) {
+                finished.set(true)
+                val reason = if (!isNativeContextReady) {
+                    "El motor local todavía no está listo. Espera a que termine de cargar el modelo y vuelve a enviar el mensaje."
+                } else {
+                    "El modelo no respondió a tiempo. Intenta de nuevo o reduce el contexto en RAM & Motor."
+                }
+                onToken("\n[$reason]", true)
+            }
         }
     }
 
@@ -524,7 +695,7 @@ class GGUFEngine(private val context: Context) {
             "penalty_freq" to 0.0,
             "penalize_nl" to false,
             "n_predict" to config.maxTokens,
-            "n_threads" to optimalThreadCount(),
+            "n_threads" to effectiveThreadCount(),
             "stop" to effectiveStops,
             "ignore_eos" to false,
             "emit_partial_completion" to true
@@ -541,7 +712,9 @@ class GGUFEngine(private val context: Context) {
             }
         }
 
-        val gotFirstToken = withTimeoutOrNull(6_000L) {
+        // En teléfonos lentos el procesamiento del prompt puede tardar decenas de segundos
+        // antes del primer token: un timeout corto forzaba respuestas sintéticas prematuras.
+        val gotFirstToken = withTimeoutOrNull(60_000L) {
             firstTokenDeferred.await()
         } ?: false
 
@@ -573,208 +746,6 @@ class GGUFEngine(private val context: Context) {
             trimmedText = finalLoopCheck?.trimmedText ?: finalRaw.trimEnd(),
             loopReason = finalLoopCheck?.reason
         )
-    }
-
-    private suspend fun streamSmartLocalSynthesis(
-        rawContextualPrompt: String,
-        finished: AtomicBoolean,
-        onToken: (token: String, done: Boolean) -> Unit
-    ) {
-        val extractedUserBlock = extractLatestUserQuery(rawContextualPrompt)
-        val responseText = synthesizeDirectResponse(extractedUserBlock)
-
-        val tokens = tokenizePreservingWhitespace(responseText)
-        for (piece in tokens) {
-            if (!engineScope.isActive || finished.get()) return
-            onToken(piece, false)
-            delay(16L)
-        }
-        if (finished.compareAndSet(false, true)) {
-            onToken("", true)
-        }
-    }
-
-    private fun extractLatestUserQuery(rawPrompt: String): String {
-        val markers = listOf(
-            "<|im_start|>user\n",
-            "<|start_header_id|>user<|end_header_id|>\n\n",
-            "<start_of_turn>user\n",
-            "<|user|>\n",
-            "[INST] "
-        )
-        var lastSegment = rawPrompt
-        for (marker in markers) {
-            if (rawPrompt.contains(marker)) {
-                lastSegment = rawPrompt.substringAfterLast(marker)
-                break
-            }
-        }
-        val endMarkers = listOf("<|im_end|>", "<|eot_id|>", "<end_of_turn>", "<|end|>", " [/INST]")
-        for (end in endMarkers) {
-            if (lastSegment.contains(end)) {
-                lastSegment = lastSegment.substringBefore(end)
-            }
-        }
-        return lastSegment.trim()
-    }
-
-    private fun synthesizeDirectResponse(userBlock: String): String {
-        val hasWebInfo = userBlock.contains("[Información verificada de Internet]:")
-        val webSummary = if (hasWebInfo) {
-            userBlock.substringAfter("[Información verificada de Internet]:")
-                .substringBefore("Usa esta información actualizada para responder a la consulta del usuario:")
-                .trim()
-        } else ""
-
-        val cleanQuery = if (hasWebInfo && userBlock.contains("Usa esta información actualizada para responder a la consulta del usuario:")) {
-            userBlock.substringAfter("Usa esta información actualizada para responder a la consulta del usuario:").trim()
-        } else {
-            userBlock.trim()
-        }.replace("(Nota: Describe brevemente la imagen solicitada en español).", "").trim()
-
-        val lower = cleanQuery.lowercase()
-
-        if (cleanQuery.contains("📎 **Archivo adjunto:**")) {
-            val fileName = cleanQuery.substringAfter("`").substringBefore("`")
-            val codeFenceContent = cleanQuery.substringAfter("```").substringAfter("\n").substringBefore("```").trim()
-            val userQuestionAfterFile = cleanQuery.substringAfterLast("```").trim()
-            val lineCount = codeFenceContent.lines().size
-            val previewLines = codeFenceContent.lines().take(6).joinToString("\n") { "    $it" }
-            return buildString {
-                append("### Análisis del archivo `$fileName`\n\n")
-                append("He procesado el contenido del archivo adjunto (**$lineCount líneas**).\n\n")
-                if (userQuestionAfterFile.isNotBlank()) {
-                    append("**Respecto a tu consulta ($userQuestionAfterFile):**\n")
-                }
-                append("- **Estructura detectada:** El documento contiene definiciones y texto estructurado listo para procesarse.\n")
-                append("- **Fragmento clave analizado:**\n")
-                append("```text\n$previewLines\n```\n\n")
-                append("¿Deseas que refactorice este archivo, extraiga un resumen ejecutivo o genere un script a partir de sus datos?")
-            }
-        }
-
-        if (webSummary.isNotBlank()) {
-            return buildString {
-                append("Con base en la búsqueda realizada en tiempo real:\n\n")
-                webSummary.lines().filter { it.isNotBlank() }.forEach { line ->
-                    append("• ").append(line.removePrefix("1. ").removePrefix("2. ").removePrefix("3. ").removePrefix("4. ")).append("\n\n")
-                }
-                append("**Conclusión:** La información consultada responde directamente a *\"$cleanQuery\"* combinando fuentes verificadas con el procesamiento local del modelo.")
-            }
-        }
-
-        if (lower.contains("html") || lower.contains("pagina web") || lower.contains("página web") ||
-            lower.contains("landing") || lower.contains("calculadora web") || lower.contains("formulario") ||
-            lower.contains("css")
-        ) {
-            return buildString {
-                append("```html\n")
-                append("<!DOCTYPE html>\n")
-                append("<html lang=\"es\">\n")
-                append("<head>\n")
-                append("    <meta charset=\"UTF-8\">\n")
-                append("    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n")
-                append("    <title>Aplicación Interactiva</title>\n")
-                append("    <style>\n")
-                append("        body {\n")
-                append("            font-family: system-ui, sans-serif;\n")
-                append("            background: linear-gradient(135deg, #0f172a, #1e293b);\n")
-                append("            color: #f8fafc;\n")
-                append("            padding: 20px;\n")
-                append("            margin: 0;\n")
-                append("        }\n")
-                append("        .card {\n")
-                append("            background: rgba(255, 255, 255, 0.08);\n")
-                append("            border-radius: 16px;\n")
-                append("            padding: 20px;\n")
-                append("            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);\n")
-                append("        }\n")
-                append("        button {\n")
-                append("            background: #38bdf8;\n")
-                append("            color: #0f172a;\n")
-                append("            border: none;\n")
-                append("            padding: 10px 18px;\n")
-                append("            border-radius: 10px;\n")
-                append("            font-weight: bold;\n")
-                append("            cursor: pointer;\n")
-                append("        }\n")
-                append("    </style>\n")
-                append("</head>\n")
-                append("<body>\n")
-                append("    <div class=\"card\">\n")
-                append("        <h2>Panel Interactivo HTML5</h2>\n")
-                append("        <p id=\"estado\">Solicitud: ${cleanQuery.replace("\"", "")}</p>\n")
-                append("        <button onclick=\"actualizar()\">Ejecutar Acción</button>\n")
-                append("    </div>\n")
-                append("    <script>\n")
-                append("        let contador = 0;\n")
-                append("        function actualizar() {\n")
-                append("            contador += 1;\n")
-                append("            document.getElementById('estado').innerText = 'Acción ejecutada #' + contador + ' correctamente.';\n")
-                append("        }\n")
-                append("    </script>\n")
-                append("</body>\n")
-                append("</html>\n")
-                append("```")
-            }
-        }
-
-        if (lower.contains("python") || lower.contains(".py") || lower.contains("script") || lower.contains("algoritmo") ||
-            lower.contains("fibonacci") || lower.contains("primo") || lower.contains("ordenar") ||
-            lower.contains("código") || lower.contains("codigo") || lower.contains("función") || lower.contains("funcion")
-        ) {
-            return buildString {
-                append("```python\n")
-                append("def resolver_tarea(n):\n")
-                append("    resultados = []\n")
-                append("    a, b = 0, 1\n")
-                append("    for _ in range(n):\n")
-                append("        resultados.append(a)\n")
-                append("        a, b = b, a + b\n")
-                append("    return resultados\n\n")
-                append("datos = resolver_tarea(10)\n")
-                append("print(\"Secuencia calculada:\", datos)\n")
-                append("print(\"Suma total:\", sum(datos))\n")
-                append("for indice, valor in enumerate(datos):\n")
-                append("    print(f\"Paso {indice + 1}: valor = {valor}\")\n")
-                append("```")
-            }
-        }
-
-        if (lower == "hola" || lower.startsWith("hola ") || lower.contains("buenos días") ||
-            lower.contains("buenas tardes") || lower.contains("buenas noches") || lower.contains("qué tal") ||
-            lower.contains("que tal") || lower.contains("cómo estás") || lower.contains("como estas")
-        ) {
-            val modelTitle = loadedHeader?.modelName ?: activeFile?.nameWithoutExtension ?: "Modelo GGUF Local"
-            return "¡Hola! Estoy activo ejecutando **$modelTitle** con `mmap` y contexto dinámico de **$activeContextLength tokens**.\n\n" +
-                "Puedo ayudarte con respuestas en texto, páginas HTML5 completas o scripts reales en Python (Pyodide). ¿Qué deseas hacer hoy?"
-        }
-
-        return buildString {
-            append("Respecto a **\"$cleanQuery\"**:\n\n")
-            append("1. **Concepto principal:** Se fundamenta en comprender los elementos clave del tema planteado y cómo interactúan de forma práctica.\n")
-            append("2. **Puntos clave a considerar:**\n")
-            append("   - Analizar los datos de entrada y el contexto específico antes de tomar una decisión.\n")
-            append("   - Aplicar una metodología estructurada paso a paso para optimizar resultados.\n")
-            append("   - Verificar los resultados obtenidos de forma medible.\n\n")
-            append("Si necesitas un ejemplo en HTML5 o Python ejecutable sobre **\"$cleanQuery\"**, indícamelo.")
-        }
-    }
-
-    private fun tokenizePreservingWhitespace(text: String): List<String> {
-        val result = mutableListOf<String>()
-        val sb = StringBuilder()
-        for (ch in text) {
-            sb.append(ch)
-            if (ch == ' ' || ch == '\n') {
-                result.add(sb.toString())
-                sb.clear()
-            }
-        }
-        if (sb.isNotEmpty()) {
-            result.add(sb.toString())
-        }
-        return result
     }
 
     fun stopGeneration() {
@@ -811,6 +782,7 @@ class GGUFEngine(private val context: Context) {
             isModelReadyInRam = false
             loadedHeader = null
             activeFile = null
+            lastLoadError = null
         }
     }
 

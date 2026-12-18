@@ -26,6 +26,7 @@ import com.example.domain.ModelRuntimeInfo
 import com.example.domain.PromptTemplateFormat
 import com.example.domain.StorageLocationOption
 import com.example.domain.SystemPersona
+import com.example.domain.WeightLoadMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -130,6 +131,25 @@ class EdgeAIViewModel(
     // Ubicación de almacenamiento activa (Memoria Interna por defecto para máxima compatibilidad)
     private val _storageLocation = MutableStateFlow(StorageLocationOption.INTERNAL_FILES)
     val storageLocation: StateFlow<StorageLocationOption> = _storageLocation.asStateFlow()
+
+    // Modo de carga de pesos: almacenamiento (mmap, modelos grandes) o RAM completa (mlock)
+    private val _weightLoadMode = MutableStateFlow(WeightLoadMode.STORAGE)
+    val weightLoadMode: StateFlow<WeightLoadMode> = _weightLoadMode.asStateFlow()
+
+    // Aceleración GPU (backend Vulkan compilado en el motor nativo propio)
+    private val _gpuAcceleration = MutableStateFlow(false)
+    val gpuAcceleration: StateFlow<Boolean> = _gpuAcceleration.asStateFlow()
+
+    // Hilos de CPU para inferencia (n_threads). 0 = automático (núcleos/2, máx. 6)
+    private val _threadCount = MutableStateFlow(0)
+    val threadCount: StateFlow<Int> = _threadCount.asStateFlow()
+
+    // Porcentaje de capas del modelo que se envían a la GPU (VRAM). 100 = todas las que quepan.
+    private val _gpuLayerPercent = MutableStateFlow(100)
+    val gpuLayerPercent: StateFlow<Int> = _gpuLayerPercent.asStateFlow()
+
+    /** Núcleos lógicos del teléfono (máximo del selector de hilos). */
+    val availableCores: Int = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
 
     private val _activeStoragePath = MutableStateFlow("")
     val activeStoragePath: StateFlow<String> = _activeStoragePath.asStateFlow()
@@ -240,6 +260,23 @@ class EdgeAIViewModel(
             ?: EdgeModelCatalog.openCodeModels.firstOrNull { it.tier == loadedTier }
             ?: EdgeModelCatalog.openCodeModels.first()
         _selectedOpenCodeModel.value = foundModel
+
+        val savedLoadMode = prefs.getString("weight_load_mode", WeightLoadMode.STORAGE.name)
+        val loadedLoadMode = try {
+            WeightLoadMode.valueOf(savedLoadMode ?: WeightLoadMode.STORAGE.name)
+        } catch (e: Exception) {
+            WeightLoadMode.STORAGE
+        }
+        _weightLoadMode.value = loadedLoadMode
+        aiEngine.updateLoadMode(loadedLoadMode)
+
+        _gpuAcceleration.value = prefs.getBoolean("gpu_acceleration", false)
+
+        val savedThreads = prefs.getInt("thread_count", 0)
+        _threadCount.value = savedThreads.coerceIn(0, availableCores)
+        if (savedThreads > 0) aiEngine.updateThreadCount(savedThreads)
+
+        _gpuLayerPercent.value = prefs.getInt("gpu_layer_percent", 100).coerceIn(10, 100)
     }
 
     private fun initializeDefaultSessionAndStorage() {
@@ -280,14 +317,6 @@ class EdgeAIViewModel(
                     modelId = defaultSpec.id
                 )
                 _currentSessionId.value = newId
-                repository.addMessage(
-                    sessionId = newId,
-                    content = "¡Hola! Ahora el motor utiliza **llama.cpp nativo (JNI en RAM)** sin respuestas predeterminadas.\n\n" +
-                        "• Todos los mensajes y bloques de código incluyen un botón **Copiar**.\n" +
-                        "• El código generado respeta automáticamente las **sangrías de 4 espacios** y formato monoespaciado.",
-                    isUser = false,
-                    modelUsed = "llama.cpp JNI"
-                )
             }
 
             refreshModelStoreState()
@@ -371,6 +400,126 @@ class EdgeAIViewModel(
             "Ruta de guardado actualizada: ${dir.absolutePath}"
         )
         refreshModelStoreState()
+    }
+
+    /**
+     * Cambia cómo se cargan los pesos del GGUF en llama.cpp:
+     * - [WeightLoadMode.STORAGE]: mmap bajo demanda (permite modelos más grandes que la RAM).
+     * - [WeightLoadMode.FULL_RAM]: todo el modelo fijado en RAM con mlock (más rápido si cabe).
+     *
+     * El cambio se aplica la próxima vez que cargues un modelo.
+     */
+    /**
+     * Activa o desactiva el offload a GPU (backend Vulkan) para el próximo modelo que cargues.
+     * Se envían todas las capas (99) y llama.cpp decide cuántas caben en el dispositivo.
+     */
+    fun setGpuAcceleration(enabled: Boolean) {
+        val changed = _gpuAcceleration.value != enabled
+        _gpuAcceleration.value = enabled
+        prefs.edit().putBoolean("gpu_acceleration", enabled).apply()
+        _statusBanner.value = EngineStatusBanner(
+            if (enabled) {
+                "GPU Vulkan activada: si el teléfono la soporta se usa; si no, se queda en CPU."
+            } else {
+                "GPU desactivada: inferencia en CPU."
+            }
+        )
+        if (changed) reloadActiveModelIfAny()
+    }
+
+    /**
+     * Vuelve a cargar el modelo activo para aplicar de inmediato el modo de pesos o la GPU.
+     */
+    private fun reloadActiveModelIfAny() {
+        val activeId = _loadedModelId.value ?: return
+        val spec = _catalogModels.value.find { it.id == activeId } ?: return
+        loadModelIntoRam(spec, restoreCachedSession = true)
+    }
+
+    /**
+     * Libera los pesos de la caché de páginas (quedan en ROM/almacenamiento) sin descargar el modelo
+     * ni perder la conversación. La siguiente respuesta será más lenta mientras se releen.
+     */
+    fun releaseWeightsFromRam() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = aiEngine.releaseWeightsFromRam()
+            _memorySnapshot.value = aiEngine.captureMemorySnapshot()
+            _statusBanner.value = EngineStatusBanner(
+                if (ok) {
+                    "Pesos liberados de RAM: el modelo sigue cargado y se releerá desde el almacenamiento cuando se use."
+                } else {
+                    "No se pudieron liberar los pesos: no hay modelo activo o el motor no está inicializado."
+                },
+                isError = !ok
+            )
+        }
+    }
+
+    /**
+     * Precarga el archivo del modelo en la caché de páginas para acelerar la siguiente respuesta.
+     */
+    fun prefetchWeightsToRam() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = aiEngine.prefetchWeightsToRam()
+            _memorySnapshot.value = aiEngine.captureMemorySnapshot()
+            _statusBanner.value = EngineStatusBanner(
+                if (ok) {
+                    "Pesos precargados en RAM: la próxima respuesta debería ser más rápida."
+                } else {
+                    "No se pudieron precargar los pesos: no hay modelo activo o el motor no está inicializado."
+                },
+                isError = !ok
+            )
+        }
+    }
+
+    fun setWeightLoadMode(mode: WeightLoadMode) {
+        val changed = _weightLoadMode.value != mode
+        _weightLoadMode.value = mode
+        aiEngine.updateLoadMode(mode)
+        prefs.edit().putString("weight_load_mode", mode.name).apply()
+        _statusBanner.value = EngineStatusBanner(
+            if (mode == WeightLoadMode.STORAGE) {
+                "Modo Almacenamiento (mmap) activo: los pesos se leen bajo demanda desde el archivo GGUF."
+            } else {
+                "Modo RAM completa (mlock) activo: úsalo solo si el modelo cabe con holgura en la RAM libre."
+            }
+        )
+        if (changed) reloadActiveModelIfAny()
+    }
+
+    /**
+     * Ajusta qué porcentaje de capas del modelo se envía a la GPU (nivel VRAM).
+     * El resto se ejecuta en CPU leyendo desde RAM/almacenamiento. Recarga el modelo activo.
+     */
+    fun setGpuLayerPercent(percent: Int) {
+        val normalized = percent.coerceIn(10, 100)
+        val changed = _gpuLayerPercent.value != normalized
+        _gpuLayerPercent.value = normalized
+        prefs.edit().putInt("gpu_layer_percent", normalized).apply()
+        _statusBanner.value = EngineStatusBanner(
+            "Capas en GPU: $normalized% del modelo (el resto en CPU)."
+        )
+        if (changed) reloadActiveModelIfAny()
+    }
+
+    /**
+     * Ajusta los hilos de CPU usados por llama.cpp. `0` = automático.
+     * Se aplica en la siguiente respuesta sin recargar el modelo (el JNI llama a
+     * `llama_set_n_threads` antes de cada generación).
+     */
+    fun setThreadCount(count: Int) {
+        val normalized = count.coerceIn(0, availableCores)
+        _threadCount.value = normalized
+        prefs.edit().putInt("thread_count", normalized).apply()
+        aiEngine.updateThreadCount(normalized)
+        _statusBanner.value = EngineStatusBanner(
+            if (normalized == 0) {
+                "Hilos en automático (núcleos/2, máx. 6)."
+            } else {
+                "Inferencia con $normalized hilo(s) de CPU."
+            }
+        )
     }
 
     /**
@@ -605,12 +754,6 @@ class EdgeAIViewModel(
                 modelId = activeModel
             )
             _currentSessionId.value = newId
-            repository.addMessage(
-                sessionId = newId,
-                content = "Nueva sesión iniciada con personalidad **${_selectedPersona.value.title}**. ¿Sobre qué tema quieres conversar?",
-                isUser = false,
-                modelUsed = activeModel
-            )
         }
     }
 
@@ -632,12 +775,6 @@ class EdgeAIViewModel(
         val sessionId = _currentSessionId.value ?: return
         viewModelScope.launch(Dispatchers.IO) {
             repository.clearSessionMessages(sessionId)
-            repository.addMessage(
-                sessionId = sessionId,
-                content = "Historial y buffer de contexto reiniciados.",
-                isUser = false,
-                modelUsed = _loadedModelId.value ?: "Sistema"
-            )
         }
     }
 
@@ -799,7 +936,10 @@ class EdgeAIViewModel(
                 modelFile = file,
                 config = profiledConfig,
                 modelId = spec.id,
-                restoreCachedSession = restoreCachedSession
+                restoreCachedSession = restoreCachedSession,
+                loadMode = _weightLoadMode.value,
+                gpuLayers = if (_gpuAcceleration.value) 99 else 0,
+                    gpuLayerPercent = _gpuLayerPercent.value
             )
             result.fold(
                 onSuccess = { details ->
@@ -810,9 +950,16 @@ class EdgeAIViewModel(
                         _imageGenerationEnabled.value = false
                     }
                     val profileNote = if (isSmallProfile) " • Perfil ≤2B anti-bucle activo" else ""
-                    _statusBanner.value = EngineStatusBanner(
-                        "Modelo activo: ${spec.name} (ctx=${aiEngine.currentDynamicContextLength})$profileNote"
-                    )
+                    _statusBanner.value = if (!aiEngine.isNativeGgufReady) {
+                        EngineStatusBanner(
+                            "El motor local no pudo iniciar: ${aiEngine.lastEngineError ?: "error nativo desconocido"}. Abre RAM & Motor o reinstala la app.",
+                            isError = true
+                        )
+                    } else {
+                        EngineStatusBanner(
+                            "Modelo activo: ${spec.name} (ctx=${aiEngine.currentDynamicContextLength})$profileNote"
+                        )
+                    }
                 },
                 onFailure = { error ->
                     _loadedModelId.value = null
@@ -929,15 +1076,15 @@ class EdgeAIViewModel(
         if (enabled && !supportsImages) {
             _imageGenerationEnabled.value = false
             _statusBanner.value = EngineStatusBanner(
-                "El modelo actual (${activeSpec?.capability?.badge ?: "Solo Texto"}) no incluye creación de imágenes. Carga un modelo '🎨 Texto + Imágenes' en Model Store.",
+                "El modelo actual (${activeSpec?.capability?.badge ?: "Solo Texto"}) no incluye interpretación de imágenes. Carga un modelo '📷 Visión + Fotos' en Model Store.",
                 isError = true
             )
             return
         }
         _imageGenerationEnabled.value = enabled
         _statusBanner.value = EngineStatusBanner(
-            if (enabled) "Modo Creación de Imágenes activado (${activeSpec?.name ?: "Multimodal"})."
-            else "Creación de imágenes desactivada. La IA generará respuestas en texto."
+            if (enabled) "Análisis de imágenes activado (${activeSpec?.name ?: "Multimodal"}): el modelo interpretará las fotos que adjuntes."
+            else "Análisis de imágenes desactivado. La IA generará respuestas en texto."
         )
     }
 
@@ -1350,13 +1497,23 @@ class EdgeAIViewModel(
                         modelFile = downloader.getModelFile(specToLoad.fileName, specToLoad.customLocalPath),
                         config = profiledConfig,
                         modelId = specToLoad.id,
-                        restoreCachedSession = shouldRestoreSession
+                        restoreCachedSession = shouldRestoreSession,
+                        loadMode = _weightLoadMode.value,
+                        gpuLayers = if (_gpuAcceleration.value) 99 else 0,
+                    gpuLayerPercent = _gpuLayerPercent.value
                     )
                     initRes.onSuccess { details ->
                         autoUnloadedModelSpec = null
                         _loadedModelId.value = specToLoad.id
                         _loadedGgufSummary.value = details
-                        _statusBanner.value = EngineStatusBanner("Modelo activo: ${specToLoad.name} (ctx=${aiEngine.currentDynamicContextLength})")
+                        _statusBanner.value = if (!aiEngine.isNativeGgufReady) {
+                            EngineStatusBanner(
+                                "Modelo cargado en modo limitado: ${aiEngine.lastEngineError ?: "el motor nativo no inicializó"}.",
+                                isError = true
+                            )
+                        } else {
+                            EngineStatusBanner("Modelo activo: ${specToLoad.name} (ctx=${aiEngine.currentDynamicContextLength})")
+                        }
                         refreshModelStoreState()
                     }.onFailure { err ->
                         _statusBanner.value = EngineStatusBanner(
@@ -1392,7 +1549,12 @@ class EdgeAIViewModel(
                 contextHistory = recentContext,
                 currentUserMessage = effectiveLocalQuery,
                 maxContextMessages = bufferLimit,
-                maxContextTokens = aiEngine.currentDynamicContextLength
+                maxContextTokens = aiEngine.currentDynamicContextLength,
+                isSmallModel = InferenceConfig.isSmallModelUnder2B(
+                    activeModelSpec.name,
+                    activeModelSpec.fileName,
+                    activeModelSpec.estimatedSizeMb
+                )
             )
 
             aiEngine.updateActiveConfig(_inferenceConfig.value)

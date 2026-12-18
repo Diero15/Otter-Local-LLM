@@ -25,14 +25,19 @@
    - Límite de tiempo de 20 segundos y botón **Detener** con recreación de WebView para proteger la app ante bucles infinitos.
    - Parser Markdown robusto (```` ``` ```` y `~~~`, bloques sin cerrar y lenguaje + nombre de archivo) y empaquetador automático que combina HTML + CSS + JS separados en un único paquete ejecutable (`HTML+CSS+JS combinado`).
    - Nueva plantilla **"Modo código ejecutable"** optimizada para modelos de 1B–4B.
+   - **Ejecución multi-mensaje:** si el modelo parte un documento en varios mensajes consecutivos del asistente, el botón **Play** del último mensaje empaqueta y ejecuta el documento completo (HTML+CSS+JS combinado o Python multi-bloque). Cada mensaje se parsea por separado para que un bloque sin cerrar no se "coma" el siguiente.
+   - **Prompt compacto para modelos ≤2B:** las instrucciones largas de sistema se reducen a una regla breve y se omite el resumen de historial, para que los modelos pequeños no repitan el prompt. La longitud de respuesta se recorta además al espacio libre de la ventana KV, evitando el *context shift* que expulsa el system prompt.
 
 2. **Protección Anti-Bucles en 2 Capas:**
    - **Capa 1 (llama.cpp JNI):** Parámetros reales de muestreo configurables en UI (`temperature`, `topK`, `topP`, `minP`, `repeatPenalty`, `repeatLastN`, `presencePenalty`), perfil automático anti-bucles para modelos ≤2B (`repeatPenalty=1.20`, `temp=0.60`, `topK=30`) y *stop sequences* por familia de modelo (`ChatML`, `Llama 3`, `Gemma`, `Phi-3`, `Mistral`).
    - **Capa 2 (`LoopDetector` independiente):** Revisa la salida cada ~32 tokens, corta bucles de repetición, recorta el texto repetido y reintenta automáticamente una vez con mayor penalización.
 
 3. **Gestión Realista de RAM:**
-   - Carga GGUF con `use_mmap=true` y `use_mlock=false`.
-   - Cálculo dinámico de ventana de contexto (`n_ctx` entre 512 y 4096) según `ActivityManager.MemoryInfo` y tamaño del modelo, con recorte deslizante del historial.
+   - **Modo de carga seleccionable en la pantalla RAM Monitor:**
+     - **Almacenamiento (mmap):** `use_mmap=true` + `use_mlock=false`. Los pesos quedan respaldados por el archivo GGUF y el kernel trae solo las páginas que se usan, pudiendo descartar las frías. Permite cargar modelos más grandes que la RAM libre y habilita el *streaming de expertos* en modelos MoE (solo se leen del almacenamiento los expertos activos de cada token).
+     - **RAM completa (mlock):** `use_mmap=false` + `use_mlock=true`. Copia y fija todo el modelo en RAM: es más rápido, pero solo si el modelo cabe con holgura.
+   - Detección de arquitecturas **MoE** desde la cabecera GGUF (`expert_count` / `expert_used_count`) y recorte automático de `n_ctx` al contexto máximo entrenado del modelo.
+   - Cálculo dinámico de ventana de contexto (`n_ctx` entre 512 y 4096) según `ActivityManager.MemoryInfo`, tamaño del modelo y modo de carga, con recorte deslizante del historial.
    - Descarga proactiva ante `onTrimMemory(LOW/CRITICAL)` o tras 2 minutos en segundo plano, guardando la sesión KV en `cacheDir` y recargando bajo demanda al volver.
    - Monitor de RAM con desglose estimado (**Pesos mmap + Caché KV + Margen OS/LMK**) y explicación transparente sobre *"RAM Plus / RAM expandible"*.
 

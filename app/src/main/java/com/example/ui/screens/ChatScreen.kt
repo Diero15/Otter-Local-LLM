@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -644,11 +645,28 @@ fun ChatScreen(
         )
     }
 
-    // Auto-scroll al último mensaje cuando llega un nuevo mensaje, durante el streaming o al desplegarse el teclado
-    LaunchedEffect(messages.size, streamingState.streamingText, imeBottomPx) {
+    // Solo se auto-desplaza si el usuario está cerca del final: así puede subir a leer
+    // mientras el modelo genera sin que la lista lo devuelva al mensaje inicial.
+    val shouldAutoScroll by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            info.totalItemsCount == 0 || lastVisible >= info.totalItemsCount - 2
+        }
+    }
+
+    // Mensaje nuevo o teclado en pantalla: bajar siempre al final
+    LaunchedEffect(messages.size, imeBottomPx) {
         val totalItems = messages.size + if (streamingState.isGenerating) 1 else 0
         if (totalItems > 0) {
             listState.animateScrollToItem(totalItems - 1)
+        }
+    }
+
+    // Streaming: seguir el texto en vivo solo si el usuario no se ha ido a leer más arriba
+    LaunchedEffect(streamingState.streamingText) {
+        if (streamingState.isGenerating && shouldAutoScroll) {
+            listState.scrollToItem(messages.size)
         }
     }
 
@@ -745,9 +763,14 @@ fun ChatScreen(
             contentPadding = PaddingValues(vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            items(messages, key = { it.id }) { msg ->
+            itemsIndexed(messages, key = { _, msg -> msg.id }) { index, msg ->
                 ChatBubbleItem(
                     message = msg,
+                    // Si la respuesta viene partida en varios mensajes, el botón Play del
+                    // último mensaje ejecuta el documento acumulado completo.
+                    executionContextSegments = remember(messages, index) {
+                        CodeBundler.bundleAssistantRun(messages, index)
+                    },
                     onRunCode = { lang, code, extraFiles ->
                         sandboxRequest = SandboxLaunchRequest(lang, code, extraFiles)
                     },
@@ -1324,6 +1347,7 @@ fun ChatScreen(
 @Composable
 fun ChatBubbleItem(
     message: ChatMessageEntity,
+    executionContextSegments: List<MessageContentSegment>? = null,
     onRunCode: (language: String, code: String, extraFiles: Map<String, String>) -> Unit = { _, _, _ -> },
     onEditAndResend: (String) -> Unit = {}
 ) {
@@ -1339,11 +1363,20 @@ fun ChatBubbleItem(
         val parsed = parseMessageSegments(message.content)
         if (isUser) parsed else CodeBundler.bundleWebBlocks(parsed)
     }
-    val firstExecutableBlock = remember(segments, isUser) {
+
+    // Segmentos usados SOLO por el botón Play: si la respuesta se partió en varios
+    // mensajes del asistente, se usa el acumulado en vez de un fragmento suelto.
+    val executionSegments = if (!isUser && executionContextSegments != null) {
+        executionContextSegments
+    } else {
+        segments
+    }
+
+    val firstExecutableBlock = remember(executionSegments, isUser) {
         if (isUser) {
             null
         } else {
-            val codeBlocks = segments.filterIsInstance<MessageContentSegment.CodeBlock>()
+            val codeBlocks = executionSegments.filterIsInstance<MessageContentSegment.CodeBlock>()
             codeBlocks.firstOrNull { it.isBundled && it.allowPlay && isExecutableCodeLanguage(it.language, it.code) }
                 ?: codeBlocks.firstOrNull { it.allowPlay && isExecutableCodeLanguage(it.language, it.code) }
         }

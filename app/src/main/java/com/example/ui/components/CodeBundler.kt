@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import com.example.data.local.ChatMessageEntity
 import com.example.ui.screens.MessageContentSegment
 import com.example.ui.screens.formatCodeWithProperIndentation
 
@@ -260,6 +261,57 @@ object CodeBundler {
     }
 
     /**
+     * Rango de la racha de mensajes del asistente que termina en [index], o null si el mensaje
+     * no es el último de la racha o si la racha tiene un solo mensaje.
+     */
+    private fun assistantRunRange(messages: List<ChatMessageEntity>, index: Int): IntRange? {
+        val current = messages.getOrNull(index) ?: return null
+        if (current.isUser) return null
+        val isLastOfRun = index == messages.lastIndex || messages[index + 1].isUser
+        if (!isLastOfRun) return null
+
+        var start = index
+        while (start > 0) {
+            val prev = messages[start - 1]
+            if (prev.isUser || prev.content.isBlank() || prev.content.startsWith("¡Hola!")) break
+            start--
+        }
+        return if (start == index) null else start..index
+    }
+
+    /**
+     * Contexto de ejecución en texto para un mensaje del asistente: los modelos pequeños suelen
+     * partir un documento en varios mensajes consecutivos, así que se concatenan todos los
+     * mensajes del asistente desde el último mensaje del usuario.
+     */
+    fun buildAssistantRunContext(messages: List<ChatMessageEntity>, index: Int): String? {
+        val range = assistantRunRange(messages, index) ?: return null
+        return messages.subList(range.first, range.last + 1).joinToString("\n\n") { it.content }
+    }
+
+    /**
+     * Segmentos listos para ejecutar de la racha del asistente que termina en [index].
+     *
+     * Cada mensaje se parsea por separado: así un fence sin cerrar en un mensaje no se
+     * "come" el bloque del mensaje siguiente. Después se empaqueta el conjunto completo
+     * (HTML+CSS+JS o Python multi-bloque) igual que dentro de un solo mensaje.
+     */
+    fun bundleAssistantRun(messages: List<ChatMessageEntity>, index: Int): List<MessageContentSegment>? {
+        val range = assistantRunRange(messages, index) ?: return null
+        val runMessages = messages.subList(range.first, range.last + 1)
+        val combinedSegments = runMessages.flatMap { parseMessageSegments(it.content) }
+        val bundled = bundleWebBlocks(combinedSegments)
+        if (bundled.any { it is MessageContentSegment.CodeBlock }) {
+            return bundled
+        }
+
+        // Sin fences ni bloques: el modelo pudo escribir HTML crudo partido entre mensajes
+        // (apertura en uno y cierre en otro). Se reintenta parseando la racha completa.
+        val wholeRunText = runMessages.joinToString("\n") { it.content }
+        return bundleWebBlocks(parseMessageSegments(wholeRunText))
+    }
+
+    /**
      * Empaquetador automático dentro de UN mismo mensaje del asistente:
      * 1) HTML + CSS y/o JS -> fusiona en un único documento HTML5 autocontenido ("HTML+CSS+JS combinado"),
      *    reemplazando `<link href="...">` / `<script src="...">` coincidentes o inyectando inline.
@@ -479,7 +531,20 @@ object CodeBundler {
         cssBlocks: List<MessageContentSegment.CodeBlock>,
         jsBlocks: List<MessageContentSegment.CodeBlock>
     ): String {
-        val rawHtml = htmlBlocks.joinToString("\n\n") { it.code.trim() }
+        // Si un mensaje posterior reescribe el documento desde cero (<!DOCTYPE html> o <html>),
+        // descartar los fragmentos anteriores en vez de pegar dos documentos incompatibles.
+        val htmlPieces = mutableListOf<String>()
+        for (block in htmlBlocks) {
+            val code = block.code.trim()
+            if (code.isEmpty()) continue
+            val startsNewDocument = code.startsWith("<!DOCTYPE", ignoreCase = true) ||
+                code.startsWith("<html", ignoreCase = true)
+            if (startsNewDocument && htmlPieces.isNotEmpty()) {
+                htmlPieces.clear()
+            }
+            htmlPieces.add(code)
+        }
+        val rawHtml = htmlPieces.joinToString("\n\n")
         var doc = ensureFullHtmlDocument(rawHtml)
 
         // 1. Inyectar / reemplazar CSS

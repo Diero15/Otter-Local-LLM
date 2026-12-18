@@ -1,8 +1,11 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -35,6 +38,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -150,12 +154,45 @@ fun ModelStoreScreen(
         }
     }
 
-    // Lanzador de permisos de lectura/escritura de archivos
+    // Lanzador de permisos de lectura/escritura de archivos (Android 10 o inferior)
     val storagePermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { permissionsMap ->
-        val granted = permissionsMap.values.any { it } || Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        val granted = permissionsMap.values.any { it }
         onPermissionResult(granted)
+    }
+
+    val context = LocalContext.current
+    var storageAccessNotified by remember { mutableStateOf(false) }
+
+    // Android 11+: al volver de "Acceso a todos los archivos", re-escanea Descargas si se concedió.
+    DisposableEffect(context) {
+        val activity = context as? android.app.Activity
+        val observer = object : android.app.Application.ActivityLifecycleCallbacks {
+            override fun onActivityResumed(a: android.app.Activity) {
+                if (!storageAccessNotified &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                    Environment.isExternalStorageManager()
+                ) {
+                    storageAccessNotified = true
+                    onPermissionResult(true)
+                }
+            }
+            override fun onActivityCreated(a: android.app.Activity, s: android.os.Bundle?) {}
+            override fun onActivityStarted(a: android.app.Activity) {}
+            override fun onActivityPaused(a: android.app.Activity) {}
+            override fun onActivityStopped(a: android.app.Activity) {}
+            override fun onActivitySaveInstanceState(a: android.app.Activity, s: android.os.Bundle) {}
+            override fun onActivityDestroyed(a: android.app.Activity) {}
+        }
+        if (activity != null) {
+            activity.application.registerActivityLifecycleCallbacks(observer)
+        }
+        onDispose {
+            if (activity != null) {
+                activity.application.unregisterActivityLifecycleCallbacks(observer)
+            }
+        }
     }
 
     LaunchedEffect(selectedSubTab) {
@@ -328,15 +365,30 @@ fun ModelStoreScreen(
                         documentPickerLauncher.launch(arrayOf("*/*"))
                     },
                     onRequestStoragePermissions = {
-                        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.S_V2) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            if (Environment.isExternalStorageManager()) {
+                                onPermissionResult(true)
+                            } else {
+                                try {
+                                    context.startActivity(
+                                        Intent(
+                                            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                            Uri.parse("package:${context.packageName}")
+                                        )
+                                    )
+                                } catch (_: Exception) {
+                                    context.startActivity(
+                                        Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                                    )
+                                }
+                            }
+                        } else {
                             storagePermissionLauncher.launch(
                                 arrayOf(
                                     Manifest.permission.READ_EXTERNAL_STORAGE,
                                     Manifest.permission.WRITE_EXTERNAL_STORAGE
                                 )
                             )
-                        } else {
-                            onPermissionResult(true)
                         }
                     },
                     onLoadFromPathInput = onLoadFromLocalPath,
@@ -1047,7 +1099,7 @@ private fun ModelStoreCard(
             val enabledFeaturesText = when (spec.capability) {
                 ModelCapabilityType.TEXT_ONLY -> "Funciones en Chat: Respuestas en Texto + Búsqueda Web opcional"
                 ModelCapabilityType.TEXT_AND_CODE -> "Funciones en Chat: Respuestas en Texto + Visor ▶ Play (HTML / Python) + Búsqueda Web"
-                ModelCapabilityType.TEXT_AND_IMAGE -> "Funciones en Chat: Habilita 'Creación de imágenes' 🎨 + Respuestas en Texto + Código"
+                ModelCapabilityType.TEXT_AND_IMAGE -> "Funciones en Chat: Habilita el análisis de fotos 📷 (el modelo interpreta imágenes) + Respuestas en Texto + Código"
             }
             Text(
                 text = enabledFeaturesText,

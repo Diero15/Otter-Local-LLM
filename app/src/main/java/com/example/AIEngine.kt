@@ -6,6 +6,7 @@ import android.os.Debug
 import android.os.StatFs
 import com.example.domain.InferenceConfig
 import com.example.domain.MemorySnapshot
+import com.example.domain.WeightLoadMode
 import com.google.mediapipe.tasks.genai.llminference.LlmInference
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -37,6 +38,15 @@ class AIEngine(private val context: Context) {
     private var activeModelIdForSession: String? = null
 
     @Volatile
+    private var activeLoadMode: WeightLoadMode = WeightLoadMode.STORAGE
+
+    // Caché de residencia real (smaps es costoso de leer en cada refresco de telemetría)
+    private val residencyLock = Any()
+    private var cachedResidency: ModelResidency? = null
+    private var cachedResidencyAtMs = 0L
+    private var cachedResidencyPath: String? = null
+
+    @Volatile
     private var tokenListener: ((String, Boolean) -> Unit)? = null
 
     val isLoaded: Boolean
@@ -51,12 +61,37 @@ class AIEngine(private val context: Context) {
     val isGenerating: Boolean
         get() = isGeneratingAtomic.get()
 
+    /** true si el contexto nativo de llama.cpp está realmente inicializado. */
+    val isNativeGgufReady: Boolean
+        get() = ggufEngine.isNativeReady
+
+    /** Error real del último intento de carga nativa (null si cargó bien). */
+    val lastEngineError: String?
+        get() = ggufEngine.lastLoadError
+
     val currentDynamicContextLength: Int
         get() = activeDynamicContextLen
 
     fun updateActiveConfig(config: InferenceConfig) {
         activeConfig = config
     }
+
+    /**
+     * Modo de carga de pesos solicitado por el usuario. Se aplica al próximo modelo que se cargue
+     * y también ajusta el presupuesto de contexto mientras el motor está activo.
+     */
+    fun updateLoadMode(mode: WeightLoadMode) {
+        activeLoadMode = mode
+    }
+
+    /** Hilos de CPU para inferencia (`n_threads`). Se aplica al siguiente modelo y a las generaciones. */
+    fun updateThreadCount(count: Int) {
+        ggufEngine.updateThreadCount(count)
+    }
+
+    /** Núcleos lógicos del dispositivo, para el selector de hilos. */
+    val availableCores: Int
+        get() = ggufEngine.availableCores
 
     private fun isFileGgufFormat(file: File): Boolean {
         if (file.name.endsWith(".gguf", ignoreCase = true)) return true
@@ -73,10 +108,17 @@ class AIEngine(private val context: Context) {
     }
 
     /**
-     * Calcula dinámicamente `contextLength` (`n_ctx`) según la RAM disponible real (`ActivityManager.MemoryInfo`)
-     * y el tamaño en disco del modelo GGUF.
+     * Calcula dinámicamente `contextLength` (`n_ctx`) según la RAM disponible real (`ActivityManager.MemoryInfo`),
+     * el tamaño en disco del modelo GGUF y el [WeightLoadMode] elegido:
+     *
+     * - `FULL_RAM`: hay que reservar el archivo completo (se copia a RAM anónima y se fija con mlock).
+     * - `STORAGE`: los pesos son páginas de archivo descartables por el kernel; solo se reserva una
+     *   fracción caliente para el page cache y el resto queda para caché KV + margen del sistema.
      */
-    fun computeDynamicContextLength(modelFileSizeMb: Long): Int {
+    fun computeDynamicContextLength(
+        modelFileSizeMb: Long,
+        loadMode: WeightLoadMode = activeLoadMode
+    ): Int {
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
         activityManager.getMemoryInfo(memInfo)
@@ -89,8 +131,12 @@ class AIEngine(private val context: Context) {
             return 512
         }
 
-        // Con use_mmap=true el working set en RAM física suele rondar ~60-75% del archivo + caché KV + margen OS
-        val estimatedWorkingWeightsMb = (modelFileSizeMb * 0.65).toLong()
+        val estimatedWorkingWeightsMb = when (loadMode) {
+            // Pesos + buffers nativos de llama.cpp (decodificadores, tensores temporales)
+            WeightLoadMode.FULL_RAM -> modelFileSizeMb + (modelFileSizeMb / 10L)
+            // Páginas mmap calientes: el kernel puede descartarlas cuando necesita RAM para la caché KV
+            WeightLoadMode.STORAGE -> (modelFileSizeMb * 0.15).toLong().coerceAtMost(512L)
+        }
         val safetyMarginMb = (thresholdMb + 256L).coerceAtLeast(384L)
         val headroomMb = availRamMb - estimatedWorkingWeightsMb - safetyMarginMb
 
@@ -157,7 +203,10 @@ class AIEngine(private val context: Context) {
         modelFile: File,
         config: InferenceConfig = activeConfig,
         modelId: String? = null,
-        restoreCachedSession: Boolean = false
+        restoreCachedSession: Boolean = false,
+        loadMode: WeightLoadMode = activeLoadMode,
+        gpuLayers: Int = 0,
+        gpuLayerPercent: Int = 100
     ): Result<String> = engineMutex.withLock {
         return try {
             if (!modelFile.exists() || modelFile.length() == 0L) {
@@ -176,11 +225,14 @@ class AIEngine(private val context: Context) {
 
             if (isFileGgufFormat(modelFile)) {
                 val fileSizeMb = (modelFile.length() / (1024L * 1024L)).coerceAtLeast(1L)
-                val dynamicCtx = computeDynamicContextLength(fileSizeMb)
-                val header = ggufEngine.loadGgufModelSuspend(modelFile, dynamicCtx)
+                activeLoadMode = loadMode
+                val dynamicCtx = computeDynamicContextLength(fileSizeMb, loadMode)
+                val header = ggufEngine.loadGgufModelSuspend(
+                    modelFile, dynamicCtx, loadMode, gpuLayers, gpuLayerPercent
+                )
                 activeModelPath = modelFile.absolutePath
                 activeConfig = config
-                activeDynamicContextLen = dynamicCtx
+                activeDynamicContextLen = header.contextLength
                 activeModelIdForSession = modelId
                 isGgufActive = true
 
@@ -192,8 +244,26 @@ class AIEngine(private val context: Context) {
                     }
                 }
 
+                val modeNote = if (header.useMmap) "mmap" else "mlock"
+                val totalLayers = if (header.blockCount > 0) header.blockCount + 1 else 0
+                val offloadLayers = if (gpuLayers > 0 && totalLayers > 0) {
+                    ((totalLayers * gpuLayerPercent.coerceIn(1, 100) + 99) / 100).coerceIn(1, totalLayers)
+                } else gpuLayers
+                val gpuNote = if (gpuLayers > 0) {
+                    if (header.gpuBackendAvailable) " • GPU Vulkan ($offloadLayers/$totalLayers capas)"
+                    else " • GPU pedida, pero Vulkan no está disponible (CPU)"
+                } else " • CPU"
+                val moeNote = if (header.isMoe) {
+                    " • MoE ${header.expertCount} expertos (${header.expertUsedCount.coerceAtLeast(1)} activos)"
+                } else ""
+                val nativeNote = if (!ggufEngine.isNativeReady) " • ⚠️ motor nativo no inicializado" else ""
+                val devicesNote = if (header.gpuDevices.isNotBlank()) " • ${header.gpuDevices}" else ""
+                val threadsNote = " • ${ggufEngine.effectiveThreads} hilos"
+                val timeNote = if (header.loadDurationMs > 0L || header.contextDurationMs > 0L) {
+                    " • carga ${header.loadDurationMs} ms + contexto ${header.contextDurationMs} ms"
+                } else ""
                 Result.success(
-                    "llama.cpp JNI (mmap) • GGUF v${header.version} (${header.architecture.uppercase()}) • ctx=$dynamicCtx • ${header.fileSizeMb} MB$sessionNote"
+                    "llama.cpp JNI ($modeNote$gpuNote$devicesNote$threadsNote) • GGUF v${header.version} (${header.architecture.uppercase()}) • ctx=${header.contextLength}$moeNote • ${header.fileSizeMb} MB$timeNote$sessionNote$nativeNote"
                 )
             } else {
                 val options = LlmInference.LlmInferenceOptions.builder()
@@ -288,6 +358,20 @@ class AIEngine(private val context: Context) {
         ggufEngine.stopGeneration()
     }
 
+    /**
+     * Descarta los pesos de la caché de páginas (siguen en ROM) manteniendo el modelo cargado.
+     */
+    suspend fun releaseWeightsFromRam(): Boolean = engineMutex.withLock {
+        ggufEngine.releaseWeightsFromRam()
+    }
+
+    /**
+     * Precarga el archivo del modelo en la caché de páginas para acelerar la siguiente respuesta.
+     */
+    suspend fun prefetchWeightsToRam(): Boolean = engineMutex.withLock {
+        ggufEngine.prefetchWeightsToRam()
+    }
+
     suspend fun unloadModelSafe(saveSessionForModelId: String? = null) = engineMutex.withLock {
         if (isGgufActive && !saveSessionForModelId.isNullOrBlank() && ggufEngine.isNativeReady) {
             val file = sessionFileFor(saveSessionForModelId)
@@ -308,6 +392,25 @@ class AIEngine(private val context: Context) {
             activeModelPath = null
             isGgufActive = false
             System.gc()
+        }
+    }
+
+    /**
+     * Residencia real de los pesos del modelo activo (RAM vs almacenamiento) con caché de 2 s
+     * para no releer `/proc/self/smaps` en cada refresco de la telemetría.
+     */
+    private fun currentModelResidency(): ModelResidency? {
+        val file = ggufEngine.activeFile ?: return null
+        synchronized(residencyLock) {
+            val now = System.currentTimeMillis()
+            if (cachedResidencyPath == file.absolutePath && now - cachedResidencyAtMs < 2_000L) {
+                return cachedResidency
+            }
+            val fresh = ResidencyTelemetry.readForModel(file)
+            cachedResidency = fresh
+            cachedResidencyAtMs = now
+            cachedResidencyPath = file.absolutePath
+            return fresh
         }
     }
 
@@ -338,9 +441,10 @@ class AIEngine(private val context: Context) {
             0f
         }
 
-        val currentCtx = if (isLoaded) activeDynamicContextLen else computeDynamicContextLength(ggufMappedMb.coerceAtLeast(400L))
+        val currentCtx = if (isLoaded) activeDynamicContextLen else computeDynamicContextLength(ggufMappedMb.coerceAtLeast(400L), activeLoadMode)
         val estimatedKvMb = if (isLoaded) estimateKvCacheMb(ggufMappedMb, currentCtx) else 0L
         val safetyMarginMb = (thresholdMb + 256L).coerceAtLeast(384L)
+        val residency = if (isLoaded) currentModelResidency() else null
 
         return MemorySnapshot(
             totalDeviceRamMb = totalRamMb,
@@ -356,7 +460,18 @@ class AIEngine(private val context: Context) {
             estimatedKvCacheMb = estimatedKvMb,
             estimatedSafetyMarginMb = safetyMarginMb,
             useMmapEnabled = ggufHeader?.useMmap ?: true,
-            hasSavedSessionCache = hasSessionCache(activeModelIdForSession)
+            hasSavedSessionCache = hasSessionCache(activeModelIdForSession),
+            isMoeModel = ggufHeader?.isMoe == true,
+            expertCount = ggufHeader?.expertCount ?: 0,
+            expertUsedCount = ggufHeader?.expertUsedCount ?: 0,
+            trainedContextLength = ggufHeader?.trainedContextLength ?: 0,
+            modelResidentMb = residency?.residentMb ?: 0L,
+            modelStorageBackedMb = residency?.storageBackedMb ?: 0L,
+            modelInRamRatio = residency?.inRamRatio ?: 0f,
+            gpuBackendAvailable = ggufHeader?.gpuBackendAvailable == true,
+            gpuDevices = ggufHeader?.gpuDevices ?: "",
+            modelLayerCount = ggufHeader?.blockCount ?: 0,
+            backendInfo = ggufEngine.backendInfo()
         )
     }
 }
