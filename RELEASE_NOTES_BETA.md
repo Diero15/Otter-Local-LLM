@@ -2,7 +2,12 @@
 
 Nueva versión beta pública de **Otter Local LLM** (`com.diero777.otterlocalllm`, `versionCode = 5`), compilada en modo **`Release`** para Android **arm64-v8a**.
 
-> ⚠️ Este APK está firmado con certificado local de desarrollo (`release-local.jks`). Si tienes instalada una versión firmada con otro certificado, desinstala la anterior antes de instalar esta.
+> 📦 **APKs adjuntos:**
+> - `Otter-Local-LLM-v1.0.3-beta-release.apk` — compilado y firmado automáticamente por GitHub Actions.
+> - `Otter-Local-LLM-v1.0.3-beta-release-local.apk` — build local firmado con `release-local.jks` (el probado en dispositivo).
+> - `Otter-Local-LLM-v1.0.3-beta-release.aab` — Android App Bundle.
+>
+> ⚠️ Ambas firmas son de desarrollo (los Secrets de firma oficial aún no están configurados en el repositorio). Si tienes instalada una versión anterior, **desinstálala antes de instalar** esta, porque la firma cambia entre builds.
 
 ---
 
@@ -45,8 +50,8 @@ Nueva versión beta pública de **Otter Local LLM** (`com.diero777.otterlocalllm
 
 ### 📲 Instalación
 
-1. Descarga el APK adjunto en este release.
-2. Instálalo (si la versión previa tiene otra firma, desinstala primero).
+1. Descarga el APK adjunto en este release (`Otter-Local-LLM-v1.0.3-beta-release.apk`, o la variante `-release-local.apk`).
+2. Instálalo (si tienes una versión previa con otra firma, desinstálala primero).
 3. Abre **RAM & Motor** y revisa **"Backend nativo"** para confirmar si Vulkan está disponible en tu teléfono.
 
 ### 📄 Documentación
